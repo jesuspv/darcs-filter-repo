@@ -440,7 +440,7 @@ same-tree() { # MESSAGE LIST_A LIST_B: say MESSAGE when the tree lists match, el
 # freezes it with the step's duration) or until the step prints something (no duration)
 STEP= STEP_START=0 TICK_PID=
 step() {
-   tick-stop "$((SECONDS - STEP_START)) s"
+   step-done
    STEP=$* STEP_START=$SECONDS
    if [[ -t 1 ]]; then
       ( while :; do
@@ -452,6 +452,10 @@ step() {
    else
       printf '%s (%d s)\n' "$STEP" "$SECONDS"   # logs: elapsed since the start
    fi
+}
+
+step-done() { # the step's work is over: freeze its line with its duration
+   tick-stop "$((SECONDS - STEP_START)) s"
 }
 
 tick-stop() { # [DURATION]: end the ticking line, with DURATION when the step is over
@@ -532,7 +536,7 @@ done
 step "Finding the patches that touch $LABEL"
 log-xml "$OUT/original" --summary "${PATHS[@]}" > "$OUT/dir.xml"
 py diagnose "$OUT/dir.xml" "${PATHS[@]}" > "$OUT/mixed.tsv"   # key<TAB>name, oldest first
-tick-stop
+step-done
 printf '%d patches touch %s, %d of them mixed\n' "$(grep -c '<patch ' "$OUT/dir.xml")" "$LABEL" "$(wc -l < "$OUT/mixed.tsv")"
 # replaying a patch darcs marks as conflicting or duplicate would apply its change twice
 rc=0; py replayable "$OUT/dir.xml" > "$OUT/conflicted" || rc=$?
@@ -549,7 +553,7 @@ darcs-quiet init "$FORMAT" "$OUT/spinoff"
 py hashes "$OUT/dir.xml" > "$OUT/spinoff.hashes"
 replayed=$(py replay "$OUT/original" "$OUT/spinoff" "$OUT/spinoff.hashes" "$OUT/darcs.log" "${PATHS[@]}")
 cp "$OUT/boring" "$OUT/spinoff/_darcs/prefs/boring"
-tick-stop
+step-done
 grep -v '^[0-9]*$' <<<"$replayed" || true
 [[ $(cd "$OUT/spinoff" && darcs log --count) -eq $(tail -1 <<<"$replayed") ]] || die "internal: the spinoff's patch count is off"
 
@@ -635,6 +639,7 @@ fi
 
 step "Verifying"
 fail=0
+tick-stop   # Verifying prints its results as it goes
 (cd "$OUT/spinoff" && darcs check >>"$OUT/darcs.log" 2>&1) && echo "spinoff passes darcs check" || { echo "NOT passing darcs check: the spinoff"; fail=1; }
 same-tree "spinoff tree = $LABEL of REPO" <(py tree "$OUT/original" only "${PATHS[@]}") <(py tree "$OUT/spinoff" without) || fail=1
 if [[ -n $PRUNE ]]; then
@@ -709,8 +714,8 @@ if [[ -z $PRUNE ]]; then   # the PATHS are gone from the tree: record that, or p
 fi
 
 rm -rf "$OUT"
-step "Done"
-tick-stop "$((SECONDS - STEP_START)) s"
+step-done
+printf 'Done in %d s\n' "$SECONDS"
 echo "spinoff: $DEST$( (cd "$DEST" && darcs whatsnew -s >/dev/null 2>&1) && echo ' (with the unrecorded changes the PATHS had)')"
 if [[ -n $PRUNE ]]; then
    echo "REPO pruned; the original is in $backup, old -> new hashes in $REPO/_darcs/spinoff/rehashed.tsv"
