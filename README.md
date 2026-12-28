@@ -13,7 +13,7 @@ Usage:
   darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST [PATH...]
   darcs-spinoff --help
 
-PATH: a file or directory at REPO's top level, there today or only in the history; DEST's
+PATH: a file or directory of REPO, at any depth, there today or only in the history; DEST's
 name when none is given. Builds in DEST a new repo, the spinoff, holding the PATHS with
 their whole history and nothing else (no tags: REPO's tags are versions of the whole REPO),
 and takes the PATHS out of REPO.
@@ -39,7 +39,7 @@ Options:
 
 The spinoff's patches are REPO's, replayed: same names, authors, dates and comments, moves
 and replaces kept, restricted to the PATHS. The PATHS move to DEST as they are, untracked
-files included; the spinoff keeps them at the same paths.
+files included; the spinoff keeps them at the same paths, parent directories included.
 
 Guarantees (checked before REPO changes; exit status 0 only when all hold):
   - spinoff tree == the PATHS of REPO, and the spinoff passes darcs check
@@ -72,8 +72,7 @@ PATHS patch get new hashes, recreated with their name and date.
 
 ## Terms
 
-- **PATHS**: the files and directories to spin off, at REPO's top level (a
-  nested path depends on the patch that added its parent directories).
+- **PATHS**: the files and directories to spin off, at any depth.
 - **mixed patch**: a patch touching the PATHS and something else, split into its
   **PATHS half** and its **other half**.
 - **dependents**: the later patches that do not commute past a given patch.
@@ -94,7 +93,8 @@ PATHS patch get new hashes, recreated with their name and date.
    (`addfile`, `adddir`, `rmfile`, `rmdir`, `move` through `darcs move`, `hunk`
    by editing the file, `replace` through `darcs replace`, `binary` by taking the
    file from `darcs show contents --hash P`), then `darcs record --pipe` with P's
-   name, author, date and comment. A plain `darcs pull --matches 'touch PATH'`
+   name, author, date and comment. The parent directories of a nested PATH come
+   from patches outside the PATHS, so they are added with its first file. A plain `darcs pull --matches 'touch PATH'`
    from REPO cannot do it: each mixed patch would come whole, with everything it
    depends on, which can be most of REPO.
 2. With `--prune`, **untangle** a copy of REPO in a single `darcs rebase`:
@@ -150,7 +150,7 @@ REPO with `--prune`, 1 without; copies inside it are `cp -a`, so the only
 
 Checked before anything is built, unless noted:
 
-- PATHS at REPO's top level only (see Terms), named by some patch, and not `_darcs`.
+- PATHS must be named by some patch, and not `_darcs`.
 - DEST must not exist, and its parent must be a writable directory on REPO's
   file system: the PATHS move there by rename, which cannot fail halfway.
 - Default mode needs a darcs author for the `Remove` patch (`DARCS_EMAIL`,
@@ -162,9 +162,12 @@ Checked before anything is built, unless noted:
 - A `REPO/_darcs.new` left by an interrupted run aborts the run: check it and
   remove it.
 - The spinoff and the new REPO keep REPO's patch format (darcs-1, -2 or -3).
-- A move across the PATHS' boundary aborts the run.
+- A move across the PATHS' boundary aborts the run, the rename of a PATH's parent
+  directory included.
 - So does a patch of the PATHS that darcs marks as conflicting or duplicate (old
   merges): replaying it would apply its change twice.
+- `--prune` only: a nested PATH whose parent directory was deleted by some patch
+  aborts, since that patch depends on the PATH's.
 - `--prune` only: a mixed patch whose dependents include such patches aborts,
   since rebase cannot replay them; a PATH that was in the repo's first patch
   usually hits this, since every later patch depends on it, and the spinoff is
@@ -182,6 +185,9 @@ Checked before anything is built, unless noted:
 - `darcs log PATH` follows the file there today: the patches of an older file,
   deleted at the same path, are missing. The PATHS' patches are found by name in
   the summaries of the whole history instead.
+- `record` and `amend --unrecord` limited to a path also take the `adddir` of its
+  parent directories: after a split they are put back in the other half, by editing
+  `_darcs/patches/pending`.
 - `rebase unsuspend` and `amend` stamp today's date unless given `--keep-date`.
 - Each patch by another author asks `You're not AUTHOR! ... anyway?`: `yes` on
   stdin.

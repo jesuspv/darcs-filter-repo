@@ -12,7 +12,7 @@ Usage:
   darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST [PATH...]
   darcs-spinoff --help
 
-PATH: a file or directory at REPO's top level, there today or only in the history; DEST's
+PATH: a file or directory of REPO, at any depth, there today or only in the history; DEST's
 name when none is given. Builds in DEST a new repo, the spinoff, holding the PATHS with
 their whole history and nothing else (no tags: REPO's tags are versions of the whole REPO),
 and takes the PATHS out of REPO.
@@ -38,7 +38,7 @@ Options:
 
 The spinoff's patches are REPO's, replayed: same names, authors, dates and comments, moves
 and replaces kept, restricted to the PATHS. The PATHS move to DEST as they are, untracked
-files included; the spinoff keeps them at the same paths.
+files included; the spinoff keeps them at the same paths, parent directories included.
 
 Guarantees (checked before REPO changes; exit status 0 only when all hold):
   - spinoff tree == the PATHS of REPO, and the spinoff passes darcs check
@@ -103,6 +103,15 @@ def touched(p):
         elif e.tag.endswith(("_file", "_directory")):
             paths.append((e.text or "").strip())
     return [x.removeprefix("./") for x in paths if x]
+
+
+def above(paths):
+    """The PATHS' parent directories, at every level."""
+    return {"/".join(x.split("/")[:n]) for x in paths for n in range(1, x.count("/") + 1)}
+
+
+def decode(x):   # darcs's ./a\32\b (bytes) -> a b
+    return re.sub(rb"\\(\d+)\\", lambda m: bytes([int(m.group(1))]), x).decode("utf-8", "surrogateescape").removeprefix("./")
 
 
 def is_tag(p):
@@ -174,11 +183,15 @@ def replay(src, dest, hashes, log, *paths):
             sys.exit(f"darcs {args[0]} failed while replaying, see {log}")
         return r.stdout
 
-    def decode(x):   # ./a\32\b -> a b
-        return re.sub(rb"\\(\d+)\\", lambda m: bytes([int(m.group(1))]), x).decode("utf-8", "surrogateescape").removeprefix("./")
-
     def ours(x):
         return inside(x, paths)
+
+    def parents(f):   # added by a patch outside the PATHS: add them with their first PATH
+        d = os.path.dirname(f)
+        if d and not os.path.isdir(os.path.join(dest, d)):
+            parents(d)
+            os.mkdir(os.path.join(dest, d))
+            darcs("add", "--reserved-ok", d)
 
     count = 0
     for h in (l.strip() for l in open(hashes) if l.strip()):
@@ -224,6 +237,8 @@ def replay(src, dest, hashes, log, *paths):
             if not ours(f):
                 continue
             full = os.path.join(dest, f)
+            if kind in ("adddir", "addfile", "move"):
+                parents(pr[2] if kind == "move" else f)
             if kind == "adddir":
                 os.mkdir(full)
                 darcs("add", "--reserved-ok", f)   # not --boring: darcs 2.18 then adds twice
@@ -274,6 +289,16 @@ def main():
         diagnose(*a)
     elif cmd == "touching":
         touching(*a)
+    elif cmd == "rmparent":
+        # names of the patches that delete a parent directory of the PATHS
+        emit(p.findtext("name") for p in patches(a[0])
+             if any(e.text.strip().removeprefix("./") in above(a[1:]) for e in p.iter("remove_directory")))
+    elif cmd == "newparents":
+        # split a pending patch: PENDING.parents adds the PATHS' parent directories, PENDING.rest is the rest
+        lines = open(a[0], "rb").read().splitlines(True)
+        ours = [x for x in lines if x.startswith(b"adddir ") and decode(x[7:].strip()) in above(a[1:])]
+        open(a[0] + ".parents", "wb").writelines([b"{\n", *ours, b"}\n"] if ours else [])
+        open(a[0] + ".rest", "wb").writelines(x for x in lines if x not in ours)
     elif cmd == "unknown":
         # the PATHS no patch ever named
         names = [x for p in patches(a[0]) for x in touched(p)]
@@ -340,22 +365,17 @@ def main():
         print(f"{len(new)} patches with a new hash ({tags} of them tags)")
     elif cmd == "tree":
         # ROOT without|only PATHS...: sorted entries (d PATH, f SHA1 PATH, l TARGET PATH),
-        # selected by exact path prefix; "only" keeps the PATHS' parent directories too
+        # selected by exact path prefix; "only" lists the PATHS' parent directories too, there
+        # or not: the spinoff keeps them even when REPO has since lost them
         import hashlib, os
         root, mode, paths = a[0], a[1], a[2:]
-        above = {d for x in paths for d in [os.path.dirname(x)] if d}
-        while True:
-            more = {os.path.dirname(d) for d in above if os.path.dirname(d)} - above
-            if not more:
-                break
-            above |= more
-        out = []
+        out = [f"d {x}" for x in above(paths)] if mode == "only" else []
         for dp, dns, fns in os.walk(root):
             dns[:] = sorted(n for n in dns if not (dp == root and n == "_darcs"))
             rel = os.path.relpath(dp, root)
             for n in dns + sorted(fns):
                 x = n if rel == "." else f"{rel}/{n}"
-                keep = (not inside(x, paths)) if mode == "without" else (inside(x, paths) or x in above)
+                keep = (not inside(x, paths)) if mode == "without" else inside(x, paths)
                 if not keep:
                     continue
                 full = os.path.join(dp, n)
@@ -502,7 +522,10 @@ repo-unchanged() {
 
 move-paths() { # FROM TO: move the PATHS that exist today
    local x
-   for x in "${PATHS[@]}"; do [[ ! -e $1/$x ]] || mv "$1/$x" "$2/$x"; done
+   for x in "${PATHS[@]}"; do
+      mkdir -p "$2/$(dirname "$x")"
+      [[ ! -e $1/$x ]] || mv "$1/$x" "$2/$x"
+   done
 }
 
 ################################################################################
@@ -528,10 +551,12 @@ for x; do   # relative to REPO's root, normalized: no ./, no trailing /, no ..
    x=$(realpath -m --relative-to="$REPO" "$REPO/$x")
    [[ $x != . && $x != .. && $x != ../* ]] || die "PATH must be inside REPO: $x"
    [[ $x != _darcs ]] || die "PATH cannot be _darcs"
-   # a nested path depends on the patch that added its parent directories, outside the PATHS
-   [[ $x != */* ]] || die "PATH must be at REPO's top level: $x"
    PATHS+=("$x")
 done
+for i in "${!PATHS[@]}"; do   # one inside another adds nothing, and would be moved twice
+   for x in "${PATHS[@]}"; do [[ ${PATHS[i]} != "$x"/* ]] || { unset "PATHS[$i]"; break; }; done
+done
+PATHS=("${PATHS[@]}")
 LABEL=$(printf '%s, ' "${PATHS[@]}"); LABEL=${LABEL%, }
 [[ $DEST != "$REPO" && $DEST != "$REPO"/* ]] || die "DEST must be outside REPO"
 [[ ! -e $DEST ]] || die "DEST exists: $DEST"
@@ -583,9 +608,13 @@ replayed=$(py replay "$OUT/original" "$OUT/spinoff" "$OUT/spinoff.hashes" "$OUT/
 cp "$OUT/boring" "$OUT/spinoff/_darcs/prefs/boring"
 step-done
 grep -v '^[0-9]*$' <<<"$replayed" || true
+rm -f "$OUT/spinoff/_darcs/index"   # a cache darcs rebuilds: a deletion can leave it stale, and darcs check fails
 [[ $(cd "$OUT/spinoff" && darcs log --count) -eq $(tail -1 <<<"$replayed") ]] || die "internal: the spinoff's patch count is off"
 
 if [[ -n $PRUNE ]]; then
+   # that rmdir needs the PATH deleted before: the PATH's patches cannot leave without it
+   rmparent=$(py rmparent "$OUT/original.xml" "${PATHS[@]}")
+   [[ -z $rmparent ]] || die "--prune cannot take out a PATH whose parent directory was deleted, in: ${rmparent//$'\n'/, }"
    cp -a "$OUT/original" "$OUT/untangled"
    # rebase cannot replay patches darcs marks as conflicting or duplicate: check each mixed
    # patch's dependents (what the rebase would suspend) before touching anything
@@ -618,10 +647,21 @@ if [[ -n $PRUNE ]]; then
       fi
       darcs-yes rebase unsuspend --all --keep-date --match "$m"
       darcs-yes amend --unrecord --all --keep-date --match "$m" "${PATHS[@]}"
+      # that also took out the new directories the PATHS are in, which other files need: put them back
+      cp _darcs/patches/pending "$OUT/pending"
+      py newparents "$OUT/pending" "${PATHS[@]}"
+      if [[ -s $OUT/pending.parents ]]; then
+         cp "$OUT/pending.parents" _darcs/patches/pending
+         rm -f _darcs/index   # it remembers what pending had added
+         darcs-yes amend --all --keep-date --match "$m"
+         cp "$OUT/pending.rest" _darcs/patches/pending
+         rm -f _darcs/index
+      fi
       printf '%s\n%s [%s]\n' "$meta" "$name" "$LABEL" | darcs-quiet record --pipe --all "${PATHS[@]}"
    done < "$OUT/mixed.tsv"
    if [[ -s $OUT/mixed.tsv ]]; then
-      darcs-yes rebase unsuspend --all --keep-date
+      suspended=$(darcs rebase log 2>/dev/null || true)   # none left when all were mixed
+      ! grep -q '^patch' <<<"$suspended" || darcs-yes rebase unsuspend --all --keep-date
       suspended=$(darcs rebase log 2>/dev/null || true)
       ! grep -q '^patch' <<<"$suspended" || die "rebase left suspended patches in $OUT/untangled"
    fi
