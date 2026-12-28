@@ -20,6 +20,10 @@ and takes the PATHS out of REPO.
 Everything is built and checked in a temporary directory first (kept if the run fails);
 REPO changes only at the end, and only if it got no new patch meanwhile.
 
+With /dev/null as DEST no spinoff is made: the PATHS are only taken out of REPO. The run
+stops if they hold anything not recorded (edits, or untracked files, boring ones
+included), as it would be lost.
+
 Modes:
   default   REPO gets one more patch, "Remove PATHS, spun off to their own repo": every
             hash is kept, and the PATHS' history stays in REPO (clone it with
@@ -66,6 +70,11 @@ patch rebase moves past it.
 | the PATHS' history in REPO     | stays (`darcs clone --lazy` skips it) | gone                                  |
 | other clones of REPO           | pull as usual                   | replace them                                |
 | use when                       | hashes were published, or size is all that matters | the content must really go (a leaked secret, code under another license) |
+
+`/dev/null` as DEST makes no spinoff, in either mode: `--prune REPO /dev/null PATH`
+only cleans a leaked secret out of the history, and without `--prune` it only
+records the `Remove` patch. For a secret, `REPO.bak-DATE`, the other clones and
+the darcs caches (`~/.cache/darcs`) still hold it.
 
 Without mixed patches `--prune` splits nothing: only the tags after the first
 PATHS patch get new hashes, recreated with their name and date.
@@ -151,6 +160,8 @@ REPO with `--prune`, 1 without; copies inside it are `cp -a`, so the only
 Checked before anything is built, unless noted:
 
 - PATHS must be named by some patch, and not `_darcs`.
+- With `/dev/null` as DEST, the PATHS must hold nothing unrecorded: no edits, no
+  untracked files.
 - DEST must not exist, and its parent must be a writable directory on REPO's
   file system: the PATHS move there by rename, which cannot fail halfway.
 - Default mode needs a darcs author for the `Remove` patch (`DARCS_EMAIL`,

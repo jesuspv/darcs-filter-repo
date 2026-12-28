@@ -76,6 +76,26 @@ case_moved_parent() {
    refuse "move across the PATHS boundary in 'Rename conf'" r s conf/key
 }
 
+case_discard_default() {
+   echo x > r/lib/notes
+   refuse "lib/notes" r /dev/null lib
+   rm r/lib/notes; echo x >> r/lib/x
+   refuse "lib/x" r /dev/null lib
+   (cd r; darcs revert -a >/dev/null)
+   refuse "say which PATHS" r /dev/null
+   run r /dev/null lib
+   [[ $(names r) == "Remove lib,Remove keys"* && $(files r) == ./app,./conf/app,./conf/sub/db,./deep/er/key ]] || fail "$(names r) $(files r)"
+   run r /dev/null key
+   [[ $(ls) == $'out\nr' ]] || fail "left behind: $(ls)"
+}
+
+case_discard_prune() {
+   run --prune --yes r /dev/null key conf/key conf/sub deep/er/key
+   ! secret r || fail "secret left in the history"
+   [[ $(files r) == ./app,./conf/app,./lib/x && ! -e s ]] || fail "$(files r)"
+   clean r || fail "unrecorded changes"
+}
+
 (fixture)
 declare -A PIDS
 for c in $(declare -F | sed -n 's|^declare -f \(case_\)|\1|p'); do
