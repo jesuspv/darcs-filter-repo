@@ -13,9 +13,10 @@ Usage:
   darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST [PATH...]
   darcs-spinoff --help
 
-PATH: a file or directory at REPO's top level; DEST's name when none is given. Builds in
-DEST a new repo, the spinoff, holding the PATHS with their whole history and nothing else
-(no tags: REPO's tags are versions of the whole REPO), and takes the PATHS out of REPO.
+PATH: a file or directory at REPO's top level, there today or only in the history; DEST's
+name when none is given. Builds in DEST a new repo, the spinoff, holding the PATHS with
+their whole history and nothing else (no tags: REPO's tags are versions of the whole REPO),
+and takes the PATHS out of REPO.
 Everything is built and checked in a temporary directory first (kept if the run fails);
 REPO changes only at the end, and only if it got no new patch meanwhile.
 
@@ -43,6 +44,7 @@ files included; the spinoff keeps them at the same paths.
 Guarantees (checked before REPO changes; exit status 0 only when all hold):
   - spinoff tree == the PATHS of REPO, and the spinoff passes darcs check
   - --prune: REPO's tree == its old tree without the PATHS (tracked files, by exact path)
+  - --prune: no patch left in REPO's history touches the PATHS
   - --prune: each tag's tree == the old tag's tree without the PATHS
   - --prune: every patch keeps its date, every tag stays in place (no patch before a
     tag came after it), and with --exact-order every patch keeps its order
@@ -148,7 +150,7 @@ REPO with `--prune`, 1 without; copies inside it are `cp -a`, so the only
 
 Checked before anything is built, unless noted:
 
-- PATHS at REPO's top level only (see Terms), tracked by darcs, and not `_darcs`.
+- PATHS at REPO's top level only (see Terms), named by some patch, and not `_darcs`.
 - DEST must not exist, and its parent must be a writable directory on REPO's
   file system: the PATHS move there by rename, which cannot fail halfway.
 - Default mode needs a darcs author for the `Remove` patch (`DARCS_EMAIL`,
@@ -177,6 +179,9 @@ Checked before anything is built, unless noted:
 - Suspended patches get new hashes, so `--hash` cannot find them: select them
   with `--match 'exact "NAME"'`. Patches are tracked by (author, date, name)
   across rebase.
+- `darcs log PATH` follows the file there today: the patches of an older file,
+  deleted at the same path, are missing. The PATHS' patches are found by name in
+  the summaries of the whole history instead.
 - `rebase unsuspend` and `amend` stamp today's date unless given `--keep-date`.
 - Each patch by another author asks `You're not AUTHOR! ... anyway?`: `yes` on
   stdin.
@@ -199,6 +204,10 @@ Checked before anything is built, unless noted:
   stdout first, comments may hold unescaped control chars (a NUL), and file
   arguments resolve against the cwd, not `--repodir`. `darcs show tags` takes no
   `--repodir`.
+
+# Tests
+
+`./test.sh` runs the script on toy repos in a temporary directory.
 
 # Installation
 

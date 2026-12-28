@@ -12,9 +12,10 @@ Usage:
   darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST [PATH...]
   darcs-spinoff --help
 
-PATH: a file or directory at REPO's top level; DEST's name when none is given. Builds in
-DEST a new repo, the spinoff, holding the PATHS with their whole history and nothing else
-(no tags: REPO's tags are versions of the whole REPO), and takes the PATHS out of REPO.
+PATH: a file or directory at REPO's top level, there today or only in the history; DEST's
+name when none is given. Builds in DEST a new repo, the spinoff, holding the PATHS with
+their whole history and nothing else (no tags: REPO's tags are versions of the whole REPO),
+and takes the PATHS out of REPO.
 Everything is built and checked in a temporary directory first (kept if the run fails);
 REPO changes only at the end, and only if it got no new patch meanwhile.
 
@@ -42,6 +43,7 @@ files included; the spinoff keeps them at the same paths.
 Guarantees (checked before REPO changes; exit status 0 only when all hold):
   - spinoff tree == the PATHS of REPO, and the spinoff passes darcs check
   - --prune: REPO's tree == its old tree without the PATHS (tracked files, by exact path)
+  - --prune: no patch left in REPO's history touches the PATHS
   - --prune: each tag's tree == the old tag's tree without the PATHS
   - --prune: every patch keeps its date, every tag stays in place (no patch before a
     tag came after it), and with --exact-order every patch keeps its order
@@ -111,12 +113,28 @@ def inside(x, paths):
     return any(x == d or x.startswith(d + "/") for d in paths)
 
 
-def diagnose(xml, *paths):
+def touching(xml, *paths):
+    """The log's patches that name one of the PATHS, as an xml log. By name over the whole
+    history: `darcs log PATH` follows one file, missing an older one deleted at that path."""
+    found, seen = [], set()   # seen: every name so far, those a directory's move gave included
     for p in patches(xml):
         for e in p.iter("move"):
-            ends = [inside(x.removeprefix("./"), paths) for x in (e.get("from"), e.get("to"))]
-            if ends[0] != ends[1]:
+            a, b = (e.get(k).removeprefix("./") for k in ("from", "to"))
+            moved = {x: b + x[len(a):] for x in seen | {a} if inside(x, [a])}
+            if any(inside(x, paths) != inside(y, paths) for x, y in moved.items()):
                 sys.exit(f"move across the PATHS boundary in '{p.findtext('name')}': not handled")
+            seen |= set(moved.values())
+        seen |= set(touched(p))
+        if any(inside(x, paths) for x in touched(p)):
+            found.append(p)
+    print("<changelog>")
+    for p in reversed(found):   # newest first, as darcs
+        print(ET.tostring(p, encoding="unicode").rstrip())
+    print("</changelog>")
+
+
+def diagnose(xml, *paths):
+    for p in patches(xml):
         if not all(inside(x, paths) for x in touched(p)):
             print(f"{key(p)}\t{p.findtext('name')}")
 
@@ -254,6 +272,12 @@ def main():
     cmd, *a = sys.argv[1:]
     if cmd == "diagnose":
         diagnose(*a)
+    elif cmd == "touching":
+        touching(*a)
+    elif cmd == "unknown":
+        # the PATHS no patch ever named
+        names = [x for p in patches(a[0]) for x in touched(p)]
+        emit(x for x in a[1:] if not any(inside(n, [x]) for n in names))
     elif cmd == "hash":
         h = keymap(a[0]).get(a[1])
         print(h) if h else sys.exit(3)
@@ -476,6 +500,11 @@ repo-unchanged() {
       || die "REPO got new patches during the run: nothing changed, run again"
 }
 
+move-paths() { # FROM TO: move the PATHS that exist today
+   local x
+   for x in "${PATHS[@]}"; do [[ ! -e $1/$x ]] || mv "$1/$x" "$2/$x"; done
+}
+
 ################################################################################
 
 [[ ${1:-} == -h || ${1:-} == --help ]] && { help; exit 0; }
@@ -499,7 +528,6 @@ for x; do   # relative to REPO's root, normalized: no ./, no trailing /, no ..
    x=$(realpath -m --relative-to="$REPO" "$REPO/$x")
    [[ $x != . && $x != .. && $x != ../* ]] || die "PATH must be inside REPO: $x"
    [[ $x != _darcs ]] || die "PATH cannot be _darcs"
-   [[ -e $REPO/$x ]] || die "no such PATH in REPO: $x"
    # a nested path depends on the patch that added its parent directories, outside the PATHS
    [[ $x != */* ]] || die "PATH must be at REPO's top level: $x"
    PATHS+=("$x")
@@ -527,14 +555,14 @@ trap 'rc=$?; tick-stop; [[ $rc -eq 0 ]] || printf "%s: work kept in %s\n" "$SCRI
 step "Cloning $REPO"
 darcs-quiet clone "$REPO" "$OUT/original"   # the only darcs clone: copies inside OUT use cp -a
 cp "$OUT/original/_darcs/prefs/boring" "$OUT/boring"
-log-xml "$OUT/original" > "$OUT/original.xml"
-tracked=$(cd "$OUT/original" && darcs show files 2>>"$OUT/darcs.log")
-for x in "${PATHS[@]}"; do
-   grep -qFx "./$x" <<<"$tracked" || die "PATH not tracked by darcs: $x"
-done
+TRACKED=   # the PATHS there today: none, when they are only in the history
+for x in "${PATHS[@]}"; do [[ ! -e $OUT/original/$x ]] || TRACKED=1; done
+log-xml "$OUT/original" --summary > "$OUT/original.xml"
 
 step "Finding the patches that touch $LABEL"
-log-xml "$OUT/original" --summary "${PATHS[@]}" > "$OUT/dir.xml"
+py touching "$OUT/original.xml" "${PATHS[@]}" > "$OUT/dir.xml"
+unknown=$(py unknown "$OUT/dir.xml" "${PATHS[@]}")
+[[ -z $unknown ]] || die "no patch of REPO ever had PATH: ${unknown//$'\n'/, }"
 py diagnose "$OUT/dir.xml" "${PATHS[@]}" > "$OUT/mixed.tsv"   # key<TAB>name, oldest first
 step-done
 printf '%d patches touch %s, %d of them mixed\n' "$(grep -c '<patch ' "$OUT/dir.xml")" "$LABEL" "$(wc -l < "$OUT/mixed.tsv")"
@@ -597,7 +625,7 @@ if [[ -n $PRUNE ]]; then
       suspended=$(darcs rebase log 2>/dev/null || true)
       ! grep -q '^patch' <<<"$suspended" || die "rebase left suspended patches in $OUT/untangled"
    fi
-   log-xml "$OUT/untangled" "${PATHS[@]}" > "$OUT/dir-untangled.xml"   # what to obliterate
+   log-xml "$OUT/untangled" --summary | py touching /dev/stdin "${PATHS[@]}" > "$OUT/dir-untangled.xml"   # what to obliterate
 fi
 
 if [[ -n $PRUNE ]]; then
@@ -644,6 +672,9 @@ tick-stop   # Verifying prints its results as it goes
 same-tree "spinoff tree = $LABEL of REPO" <(py tree "$OUT/original" only "${PATHS[@]}") <(py tree "$OUT/spinoff" without) || fail=1
 if [[ -n $PRUNE ]]; then
    for x in "${PATHS[@]}"; do [[ ! -e $OUT/parent/$x ]] || { echo "NOT gone from the parent: $x"; fail=1; }; done
+   log-xml "$OUT/parent" --summary > "$OUT/parent-summary.xml"
+   left=$(py touching "$OUT/parent-summary.xml" "${PATHS[@]}" | grep -c '<patch ' || true)
+   [[ $left -eq 0 ]] && echo "no patch of the parent touches $LABEL" || { echo "NOT gone from the parent's history: $left patches"; fail=1; }
    same-tree "parent tree = REPO without $LABEL" <(py tree "$OUT/original" without "${PATHS[@]}") <(py tree "$OUT/parent" without "${PATHS[@]}") || fail=1
    # tags newest first on copies: cut what follows the tag, compare, then drop the tag itself so
    # the next one is the last tag (name and hash selection only see patches after the last tag)
@@ -673,7 +704,7 @@ rm -f "$OUT/tree.diff"
 if [[ -n $PRUNE ]]; then
    step "Impact on REPO"
    tick-stop
-   py impact "$OUT/mixed.tsv" <(log-xml "$OUT/parent" --summary) "$OUT/original.xml" "$OUT/rehashed.tsv" "$LABEL"
+   py impact "$OUT/mixed.tsv" "$OUT/parent-summary.xml" "$OUT/original.xml" "$OUT/rehashed.tsv" "$LABEL"
    if [[ -s $OUT/rehashed.tsv && -z $YES ]]; then
       tags=$(grep -c $'\tTAG ' "$OUT/rehashed.tsv" || true)
       printf '%d patches of REPO will get a new hash (%d of them tags): other clones of REPO\n' "$(wc -l < "$OUT/rehashed.tsv")" "$tags"
@@ -703,11 +734,11 @@ if [[ -n $PRUNE ]]; then
    done < "$OUT/rehashed.tsv" >> _darcs/spinoff/rehashed.tsv
 fi
 mkdir "$DEST"
-for x in "${PATHS[@]}"; do mv "$REPO/$x" "$DEST/$x"; done   # untracked files in them go along
+move-paths "$REPO" "$DEST"   # untracked files in them go along
 cp -a "$OUT/spinoff/_darcs" "$DEST/_darcs"
-if [[ -z $PRUNE ]]; then   # the PATHS are gone from the tree: record that, or put them back
+if [[ -z $PRUNE && -n $TRACKED ]]; then   # the PATHS are gone from the tree: record that, or put them back
    if ! darcs record --all -m "Remove $LABEL, spun off to their own repo" "${PATHS[@]}" </dev/null >>"$OUT/darcs.log" 2>&1; then
-      for x in "${PATHS[@]}"; do mv "$DEST/$x" "$REPO/$x"; done
+      move-paths "$DEST" "$REPO"
       rm -rf "$DEST"
       die "darcs record failed, REPO put back as it was: see $OUT/darcs.log"
    fi
@@ -719,6 +750,8 @@ printf 'Done in %d s\n' "$SECONDS"
 echo "spinoff: $DEST$( (cd "$DEST" && darcs whatsnew -s >/dev/null 2>&1) && echo ' (with the unrecorded changes the PATHS had)')"
 if [[ -n $PRUNE ]]; then
    echo "REPO pruned; the original is in $backup, old -> new hashes in $REPO/_darcs/spinoff/rehashed.tsv"
-else
+elif [[ -n $TRACKED ]]; then
    echo "REPO: last patch 'Remove $LABEL, spun off to their own repo'; every hash kept"
+else
+   echo "REPO unchanged: $LABEL only in its history"
 fi
