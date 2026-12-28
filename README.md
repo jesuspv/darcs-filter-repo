@@ -173,12 +173,13 @@ Checked before anything is built, unless noted:
 - A `REPO/_darcs.new` left by an interrupted run aborts the run: check it and
   remove it.
 - The spinoff and the new REPO keep REPO's patch format (darcs-1, -2 or -3).
-- A move across the PATHS' boundary aborts the run, the rename of a PATH's parent
-  directory included.
+- A move across the PATHS' boundary aborts the run, the rename of a parent directory
+  while it holds a PATH included.
+- An untracked file at a PATH that is only in the history stays in REPO.
 - So does a patch of the PATHS that darcs marks as conflicting or duplicate (old
   merges): replaying it would apply its change twice.
-- `--prune` only: a nested PATH whose parent directory was deleted by some patch
-  aborts, since that patch depends on the PATH's.
+- `--prune` only: a nested PATH whose parent directory was renamed, or deleted after
+  holding it, aborts: that patch depends on the PATH's, or changes their names.
 - `--prune` only: a mixed patch whose dependents include such patches aborts,
   since rebase cannot replay them; a PATH that was in the repo's first patch
   usually hits this, since every later patch depends on it, and the spinoff is

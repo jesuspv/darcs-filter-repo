@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs darcs-spinoff on toy repos in a temporary directory, the cases in parallel: ./test.sh
+# Runs darcs-spinoff on toy repos in a temporary directory, two cases at a time and at low priority: ./test.sh
 set -o errexit -o nounset -o pipefail
+renice -n 19 $$ >/dev/null
 
 TOOL=$(dirname "$(readlink -f "$0")")/darcs-spinoff
 DIR=$(mktemp -d)
@@ -66,14 +67,17 @@ case_prune() {
 
 case_deleted_parent() {
    rm -r r/conf; (cd r; record "Remove conf")
-   refuse "parent directory was deleted, in: Remove conf" --prune --yes r s conf/key
+   refuse "renamed or deleted, in: Remove conf" --prune --yes r s conf/key
    run r s conf/key
 }
 
 case_moved_parent() {
    (cd r; darcs move -q conf etc; record "Rename conf")
-   refuse "move across the PATHS boundary in 'Rename conf'" r s etc/key
-   refuse "move across the PATHS boundary in 'Rename conf'" r s conf/key
+   refuse "move across the PATHS boundary in 'Rename conf'" r s etc/sub
+   refuse "move across the PATHS boundary in 'Rename conf'" r s conf/sub
+   refuse "renamed or deleted, in: Rename conf" --prune --yes r s conf/key
+   run r s conf/key   # already deleted when conf was renamed
+   secret s || fail "no history"
 }
 
 case_discard_default() {
@@ -85,6 +89,9 @@ case_discard_default() {
    refuse "say which PATHS" r /dev/null
    run r /dev/null lib
    [[ $(names r) == "Remove lib,Remove keys"* && $(files r) == ./app,./conf/app,./conf/sub/db,./deep/er/key ]] || fail "$(names r) $(files r)"
+   mkfifo r/conf/sub/pipe
+   refuse "conf/sub/pipe" r /dev/null conf/sub
+   rm r/conf/sub/pipe
    run r /dev/null key
    [[ $(ls) == $'out\nr' ]] || fail "left behind: $(ls)"
 }
@@ -96,9 +103,32 @@ case_discard_prune() {
    clean r || fail "unrecorded changes"
 }
 
+case_untracked_at_gone_path() {
+   echo live > r/key; ln -s ../app r/conf/key
+   run r s key conf/key
+   [[ $(cat r/key) == live && -L r/conf/key && -e r/app && ! -e s/key ]] || fail "$(files r)"
+   [[ $(names r) == "$(names ../repo)" ]] || fail "REPO changed"
+}
+
+case_no_permission() {
+   chmod a-w r/conf
+   refuse "no permission to move conf/sub" r s lib conf/sub
+   chmod u+w r/conf
+   [[ -e r/lib/x && ! -e s ]] || fail "left half done"
+}
+
+case_prune_edit_and_new_parent() {
+   (cd r; echo SECRET7 > lib/key; record "Add lib key"
+    mkdir new; echo c >> app; echo SECRET8 >> lib/key; echo n > new/app; echo SECRET9 > new/key; record "Edit and add")
+   run --prune --yes r s lib/key new/key
+   (cd r; ! darcs log -v | grep -qE 'SECRET[789]') || fail "secret left in the history"
+   [[ $(cat r/app r/new/app) == $'a\nb\nc\nn' ]] || fail "changes lost"
+}
+
 (fixture)
 declare -A PIDS
 for c in $(declare -F | sed -n 's|^declare -f \(case_\)|\1|p'); do
+   while [[ $(jobs -rp | wc -l) -ge 2 ]]; do sleep 0.2; done
    mkdir "$DIR/$c"; cp -a "$DIR/repo" "$DIR/$c/r"
    (cd "$DIR/$c"; "$c") &
    PIDS[$c]=$!
