@@ -352,7 +352,7 @@ def main():
         rank = {key(p): i for i, p in enumerate(patches(a[0]))}
         idx = [rank[key(p)] for p in patches(a[1]) if key(p) in rank]
         n = sum(1 for x, y in zip(idx, idx[1:]) if y < x)
-        print(f"order: {n} patches out of the original's order")
+        print(f"order: {n} patches out of the original's order" + (" (--exact-order keeps it, but is slower)" if n and not a[2] else ""))
         sys.exit(1 if n and a[2] else 0)
     elif cmd == "impact":
         # exact, from the run itself: what each split left in the parent, and every new hash
