@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""darcs-filter-repo - git filter-repo mimic for darcs
+
+Usage:
+  darcs-filter-repo [--path PATH]... [--invert-paths] [--path-rename OLD:NEW]...
+                    [--subdirectory-filter DIR] [--replace-text FILE]
+                    [--replace-message FILE] [-y|--yes] REPO
+  darcs-filter-repo --help
+
+Rewrites the whole history of REPO through a filter: every patch is replayed, oldest first,
+into a new repo, with only the changes that pass. Names, authors, dates, comments, order,
+tags, moves and explicit dependencies are kept. A patch left with no change is dropped.
+
+Options:
+  --path PATH          keep only PATH, a file or directory at any depth, there today or only
+                       in the history. Repeat it for more. A PATH is a name: a file renamed
+                       to or from it is only kept while it has that name.
+  --invert-paths       keep everything but the PATHs
+  --path-rename OLD:NEW
+                       put what is at OLD, a file or directory, at NEW. An empty OLD or NEW
+                       is the root. The first rule that matches a path is used. --path goes
+                       before it: it takes the names that REPO has.
+  --subdirectory-filter DIR
+                       keep only DIR and make it the root: --path DIR --path-rename DIR:
+  --replace-text FILE  replace text in the files' contents. One rule per line, applied in
+                       order: OLD==>NEW, or OLD alone to put ***REMOVED***. OLD is literal,
+                       or a Python regex after "regex:", with \\1 groups in NEW. Binary files
+                       are left as they are.
+  --replace-message FILE
+                       the same, in the names and comments of patches and tags
+  -y, --yes            rewrite REPO without asking
+  -h, --help           show this help
+
+The first patch the filter changes and all those after it get new hashes, so the other clones
+of REPO must be replaced: pushing from one would bring the old history back.
+
+The new history is built and compared with the filtered original, patch by patch, in a temporary
+directory (TMPDIR, kept if the run fails). REPO changes only at the end, after asking. The
+original is left in REPO.bak-DATE, and the old -> new hashes in REPO/_darcs/filter-repo/rehashed.tsv.
+"""
+import argparse
+import datetime
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import namedtuple
+from pathlib import Path
+
+NAME = "darcs-filter-repo"
+DIR = None   # a directory's content in a tree: {path: bytes, or DIR}
+Patch = namedtuple("Patch", "id name author date comment deps prims")
+
+
+def die(message, code=1):
+    print(f"{NAME}: {message}", file=sys.stderr)
+    sys.exit(code)
+
+
+def say(message):
+    print(message, flush=True)
+
+
+def text(b):
+    return b.decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------- darcs
+
+class Darcs:
+    """Runs darcs with a HOME of its own: the user's defaults, boring file and hooks stay out,
+    and nothing of the history goes to their patch cache."""
+
+    def __init__(self, work):
+        home = work / "home"
+        home.mkdir()
+        self.env = {**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"),
+                    "DARCS_DONT_ESCAPE_ANYTHING": "1", "DARCS_DONT_COLOR": "1", "DARCS_EMAIL": NAME}
+
+    def run(self, cwd, *args, stdin=b"", ok=(0,)):
+        r = subprocess.run(["darcs", *args], cwd=cwd, input=stdin, capture_output=True, env=self.env)
+        if r.returncode not in ok:
+            die(f"darcs {os.fsdecode(args[0])} failed in {cwd}:\n{text(r.stdout + r.stderr)[-2000:]}")
+        return r.stdout
+
+    def history(self, repo):
+        """The repo's patches, oldest first, and their hashes."""
+        self.run(repo, "log", "--last", "1")   # a fresh clone prints "Creating a patch index" first
+        patches = parse(self.run(repo, "log", "-v", "--machine-readable"))[::-1]
+        hashes = re.findall(rb"(?m)^patch ([0-9a-f]{40})$", self.run(repo, "log"))[::-1]
+        if len(patches) != len(hashes):
+            die(f"internal: read {len(patches)} patches of {len(hashes)}")
+        return patches, [h.decode() for h in hashes]
+
+    def record_with_deps(self, repo, date, author, rest, wanted):
+        """darcs record --ask-deps: it asks for the date and author, then patch by patch, then the rest."""
+        p = subprocess.Popen(["darcs", "record", "--pipe", "--all", "--ask-deps"], cwd=repo, env=self.env,
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        p.stdin.write(date + b"\n" + author + b"\n")
+        p.stdin.flush()
+        while True:
+            seen = b""
+            while not seen.endswith((b"for more options: ", b"patch name? ")):
+                c = p.stdout.read(1)
+                if not c:
+                    die(f"darcs record --ask-deps failed:\n{text(seen)[-2000:]}")
+                seen += c
+            if seen.endswith(b"patch name? "):
+                break
+            shown = re.findall(rb"(?m)^(?:What.*\? )?patch ([0-9a-f]{40})$", seen)
+            p.stdin.write(b"y" if not shown or shown[-1].decode() in wanted else b"n")
+            p.stdin.flush()
+        out, _ = p.communicate(rest)
+        if p.returncode:
+            die(f"darcs record --ask-deps failed:\n{text(out)[-2000:]}")
+
+
+# ---------------------------------------------------------------- reading patches
+
+def path_of(x):   # darcs's ./a\32\b (bytes) -> a b
+    x = re.sub(rb"\\(\d+)\\", lambda m: bytes([int(m[1])]), x)
+    return os.fsdecode(x.removeprefix(b"./"))
+
+
+def parse(dump):
+    """The patches of `darcs log -v --machine-readable`, in its order."""
+    lines, i, patches = dump.split(b"\n"), 0, []
+
+    def header(i):   # [name / author**date / comment ] -> id, the line after it, the rest of its last line
+        name = lines[i][1:]
+        m = re.fullmatch(rb"(.*)\*([*-])([^*\]]*)(?:\](.*))?", lines[i + 1])
+        if not m:
+            die(f"cannot read the author of patch '{text(name)}'")
+        i, comment, rest = i + 2, [], m[4]
+        while rest is None:
+            if lines[i].startswith(b"]"):
+                rest = lines[i][1:]
+            else:
+                comment.append(lines[i][1:])
+            i += 1
+        return (name, m[1], m[2], m[3], tuple(comment)), i, rest.strip()
+
+    def prim(i, first):   # -> primitive change (None: nothing to do), the line after it
+        word, _, rest = first.partition(b" ")
+        if word == b"hunk":
+            f, _, n = rest.rpartition(b" ")
+            old, new = [], []
+            while i < len(lines) and lines[i][:1] in (b"-", b"+"):
+                (old if lines[i][:1] == b"-" else new).append(lines[i][1:])
+                i += 1
+            return ("hunk", path_of(f), int(n), old, new), i
+        if word in (b"addfile", b"adddir", b"rmfile", b"rmdir", b"binary"):
+            return (word.decode(), path_of(rest)), i
+        if word == b"move":
+            a, b = rest.split(b" ")
+            return ("move", path_of(a), path_of(b)), i
+        if word == b"replace":
+            f, chars, old, new = rest.rsplit(b" ", 3)
+            return ("replace", path_of(f), chars[1:-1], old, new), i
+        if word == b"changepref":
+            return ("pref", rest, lines[i + 1]), i + 2
+        if word == b"duplicate":   # a change that another patch had already made: no effect
+            while lines[i] != b"|:":
+                i += 1
+            return None, prim(i + 2, lines[i + 1])[1]
+        die(f"cannot replay '{text(patches_name[0])}': unknown change '{text(first)[:60]}'"
+            " (conflicting patches are not supported)")
+
+    patches_name = [b""]
+    while i < len(lines):
+        if not lines[i]:
+            i += 1
+            continue
+        if not lines[i].startswith(b"["):
+            die(f"cannot read the history at '{text(lines[i])[:60]}'")
+        pid, i, first = header(i)
+        patches_name[0] = pid[0]
+        deps, prims = [], []
+        if not first and i < len(lines) and lines[i].rstrip() == b"<":
+            first, i = b"<", i + 1
+        if first == b"<":
+            while not lines[i].startswith(b">"):
+                dep, i, _ = header(i)
+                deps.append(dep)
+            first, i = lines[i][1:].strip(), i + 1
+        while True:
+            if first and first not in (b"{", b"}") and not first.startswith(b"hash "):   # darcs-3's change identity
+                p, i = prim(i, first)
+                if p:
+                    prims.append(p)
+            if i >= len(lines) or lines[i].startswith(b"["):
+                break
+            first, i = lines[i], i + 1
+        comment = [c for c in pid[4] if not c.startswith(b"Ignore-this: ")]
+        patches.append(Patch(pid, pid[0], pid[1], pid[3], comment, deps, prims))
+    return patches
+
+
+def apply(tree, prim, binary):
+    """Make a primitive change on a tree. BINARY gives the contents of a binary file, which the log omits."""
+    kind, f = prim[0], prim[1]
+    if kind == "adddir":
+        tree[f] = DIR
+    elif kind == "addfile":
+        tree[f] = b""
+    elif kind in ("rmfile", "rmdir"):
+        del tree[f]
+    elif kind == "move":
+        for x in [x for x in tree if inside(x, [f])]:
+            tree[prim[2] + x[len(f):]] = tree.pop(x)
+    elif kind == "hunk":
+        _, _, n, old, new = prim
+        data = tree[f].split(b"\n")
+        if data[n - 1:n - 1 + len(old)] != old:
+            die(f"internal: {f} line {n} does not hold what a patch removes")
+        data[n - 1:n - 1 + len(old)] = new
+        tree[f] = b"\n".join(data)
+    elif kind == "replace":
+        _, _, chars, old, new = prim
+        tree[f] = re.sub(rb"(?<![" + chars + rb"])" + re.escape(old) + rb"(?![" + chars + rb"])", lambda _: new, tree[f])
+    elif kind == "binary":
+        tree[f] = binary(f)
+
+
+def binary_reader(darcs, repo, patch, digest):
+    """Contents of a binary file as PATCH left it, wherever its later moves in PATCH took it."""
+    def read(f):
+        after = patch.prims[patch.prims.index(("binary", f)) + 1:]
+        for q in after:
+            if q[0] == "move" and inside(f, [q[1]]):
+                f = q[2] + f[len(q[1]):]
+            elif q[0] == "rmfile" and q[1] == f:
+                return b""
+        return darcs.run(repo, "show", "contents", "--hash", digest, "--", f)
+    return read
+
+
+# ---------------------------------------------------------------- the filter
+
+def inside(x, paths):
+    return any(x == p or x.startswith(p + "/") for p in paths)
+
+
+def parents(x):
+    return [str(d) for d in Path(x).parents if str(d) != "."]
+
+
+def names(p):
+    """The paths that a patch's changes name."""
+    return [x for q in p.prims if q[0] != "pref" for x in q[1:3 if q[0] == "move" else 2]]
+
+
+class Filter:
+    def __init__(self, paths, invert, moves, rules, messages):
+        self.paths, self.invert, self.moves = paths, invert, moves
+        self.rules, self.messages, self.cache = rules, messages, {}
+
+    def keeps(self, x):
+        return not self.paths or inside(x, self.paths) != self.invert
+
+    def rename(self, x):   # "" is the root
+        for old, new in self.moves:
+            if not old or inside(x, [old]):
+                return "/".join(y for y in (new, x[len(old):].strip("/")) if y)
+        return x
+
+    def text(self, b, rules=None):
+        for old, new in self.rules if rules is None else rules:
+            b = old.sub(new, b)
+        return b
+
+    def content(self, b):
+        if not self.rules or b is DIR or b"\0" in b[:8192]:
+            return b
+        if b not in self.cache:
+            if len(self.cache) > 5000:
+                self.cache.clear()
+            self.cache[b] = self.text(b)
+        return self.cache[b]
+
+    def tree(self, tree):
+        out = {}
+        for x, b in tree.items():
+            y = self.rename(x) if self.keeps(x) else ""
+            if y in out and (b is not DIR or out[y] is not DIR):
+                die(f"--path-rename puts two files at {y}")
+            if y:
+                out[y] = self.content(b)
+        if self.moves or self.paths and not self.invert:   # the directories the kept paths are in
+            for x in list(out):
+                for d in parents(x):
+                    if out.get(d, DIR) is not DIR:
+                        die(f"--path-rename puts {x} inside a file")
+                    out[d] = DIR
+        return out
+
+    def meta(self, p):
+        return self.text(p.name, self.messages), p.author, p.date, [self.text(c, self.messages) for c in p.comment]
+
+
+def read_rules(file):
+    rules = []
+    for line in Path(file).read_bytes().splitlines():
+        if not line:
+            continue
+        old, arrow, new = line.rpartition(b"==>")
+        if not arrow:
+            old, new = line, b"***REMOVED***"
+        kind, regex, rest = old.partition(b"regex:")
+        try:
+            if regex and not kind:
+                rules.append((re.compile(rest), new))
+                re.sub(rest, new, b"")
+            elif old.startswith(b"glob:"):
+                die("glob: rules are not supported, use regex:", 2)
+            else:
+                old = old.removeprefix(b"literal:")
+                rules.append((re.compile(re.escape(old)), lambda _, new=new: new))
+        except re.error as e:
+            die(f"bad regex in {file}: {e}", 2)
+        if rules[-1][0].match(b""):
+            die(f"a rule in {file} matches the empty text", 2)
+    return rules
+
+
+# ---------------------------------------------------------------- replaying
+
+class Replay:
+    """The new repo, and what its working tree holds."""
+
+    def __init__(self, darcs, repo, tree):
+        self.darcs, self.repo, self.tree, self.clock = darcs, repo, dict(tree), 10**9
+        self.gone = {}   # what this patch has removed: darcs has it until the record
+
+    def write(self, f, data):
+        full = self.repo / f
+        full.write_bytes(data)
+        self.clock += 1   # darcs skips a file whose size and time did not change
+        os.utime(full, (self.clock, self.clock))
+        self.tree[f] = data
+
+    def add(self, new):   # NEW: path -> contents
+        for x in sorted(new):   # a directory sorts before what it holds
+            if new[x] is DIR:
+                (self.repo / x).mkdir()
+                self.tree[x] = DIR
+            else:
+                self.write(x, new[x])
+        back = [x for x in new if x in self.gone]
+        other = sorted((x for x in back if (self.gone[x] is DIR) != (new[x] is DIR)), reverse=True)
+        if other:   # a file where there was a directory, or the opposite
+            self.darcs.run(self.repo, "remove", "--quiet", "--", *other)
+        names = sorted(x for x in new if x not in back or x in other)
+        for x in back:
+            del self.gone[x]
+        if names:
+            prefs, aside = self.repo / "_darcs/prefs/prefs", self.repo / "_darcs/prefs/prefs.aside"
+            if prefs.exists():   # with the history's own boringfile, darcs would refuse files it once took
+                prefs.rename(aside)
+            self.darcs.run(self.repo, "add", "--quiet", "--reserved-ok", "--case-ok", "--", *names)
+            if aside.exists():
+                aside.rename(prefs)
+
+    def remove(self, gone):   # darcs records what is missing as removed
+        for x in sorted(gone, reverse=True):
+            (self.repo / x).rmdir() if self.tree[x] is DIR else (self.repo / x).unlink()
+            self.gone[x] = self.tree.pop(x)
+
+    def follow(self, prim, later, before, target, filt):
+        """Make the changes that a comparison of trees would miss: moves, replaces, preferences."""
+        kind, f = prim[0], prim[1] if prim[0] == "pref" else filt.rename(prim[1])
+        if kind == "pref":
+            self.darcs.run(self.repo, "setpref", os.fsdecode(prim[1]), os.fsdecode(prim[2]))
+        elif kind in ("rmfile", "rmdir") and f in self.tree and not any(inside(x, [f]) and x != f for x in self.tree):
+            self.remove([f])   # now: a later move may take its name
+        elif kind == "move" and f in self.tree:
+            to, end = filt.rename(prim[2]), prim[2]
+            for q in later:
+                if q[0] == "move" and inside(end, [q[1]]):
+                    end = q[2] + end[len(q[1]):]
+            end = filt.rename(end)
+            if not to or inside(to, [f]) or to in self.tree or not any(inside(x, [end]) for x in target):
+                return   # it leaves the PATHs: removed as f
+            self.add({d: DIR for d in parents(to) if d not in self.tree})
+            self.darcs.run(self.repo, "move", "--quiet", "--reserved-ok", "--case-ok", "--", f, to)
+            self.gone.pop(to, None)
+            for x in [x for x in self.tree if inside(x, [f])]:
+                self.tree[to + x[len(f):]] = self.tree.pop(x)
+        elif kind == "replace" and f in self.tree:
+            _, _, chars, old, new = prim
+            if (filt.text(old), filt.text(new)) == (old, new):
+                self.write(f, filt.content(before[prim[1]]))
+                self.darcs.run(self.repo, "replace", "--force", "--quiet", "--token-chars", f"[{os.fsdecode(chars)}]",
+                               os.fsdecode(old), os.fsdecode(new), f)
+                self.write(f, (self.repo / f).read_bytes())
+
+    def become(self, target):
+        self.remove([x for x in self.tree if x not in target or (self.tree[x] is DIR) != (target[x] is DIR)])
+        self.add({x: b for x, b in target.items() if x not in self.tree})
+        for x, b in target.items():
+            if b is not DIR and self.tree[x] != b:
+                self.write(x, b)
+
+
+def walk(darcs, repo, patches, hashes):
+    """Each patch with the trees before and after it."""
+    tree = {}
+    for p, h in zip(patches, hashes):
+        before = dict(tree)
+        for prim in p.prims:
+            apply(tree, prim, binary_reader(darcs, repo, p, h))
+        yield p, before, tree
+
+
+def is_tag(p):
+    return p.name.startswith(b"TAG ")
+
+
+def check_tags(patches):
+    """A tag must hold every patch before it: `darcs tag` makes no other kind."""
+    covers, seen = {}, set()
+    for p in patches:
+        covers[p.id] = {p.id}.union(*(covers.get(d, {d}) for d in p.deps)) if p.deps else {p.id}
+        if is_tag(p) and not seen <= covers[p.id]:
+            die(f"tag {text(p.name[4:])} does not hold every patch before it in the log: not supported")
+        seen.add(p.id)
+
+
+def main():
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            print(f"{NAME}: {message}\n\n{__doc__.split(chr(10) * 2)[1]}", file=sys.stderr)
+            sys.exit(2)
+
+    if {"-h", "--help"} & set(sys.argv[1:]):
+        print(__doc__.strip())
+        return
+    ap = Parser(add_help=False, allow_abbrev=False)
+    ap.add_argument("--path", action="append", default=[])
+    ap.add_argument("--invert-paths", action="store_true")
+    ap.add_argument("--path-rename", action="append", default=[])
+    ap.add_argument("--subdirectory-filter")
+    ap.add_argument("--replace-text")
+    ap.add_argument("--replace-message")
+    ap.add_argument("-y", "--yes", action="store_true")
+    ap.add_argument("repo")
+    a = ap.parse_args()
+    if a.subdirectory_filter is not None:
+        if a.path or a.path_rename:
+            ap.error("--subdirectory-filter goes without --path and --path-rename")
+        a.path, a.path_rename = [a.subdirectory_filter], [a.subdirectory_filter + ":"]
+    if not (a.path or a.path_rename or a.replace_text or a.replace_message):
+        ap.error("nothing to filter: give --path, --path-rename, --replace-text or --replace-message")
+    if a.invert_paths and not a.path:
+        ap.error("--invert-paths needs --path")
+
+    def path(x):
+        x = os.path.normpath(x)
+        if x.startswith("/") or x.split("/")[0] in ("..", ".", "_darcs"):
+            ap.error(f"PATH must be inside REPO, relative to its root: {x}")
+        return x
+
+    moves = []
+    for x in a.path_rename:
+        if x.count(":") != 1 or x == ":":
+            ap.error(f"--path-rename takes OLD:NEW, not {x}")
+        moves.append([path(y) if y else "" for y in x.split(":")])
+    for x in (a.replace_text, a.replace_message):
+        if x and not os.path.isfile(x):
+            ap.error(f"no such file: {x}")
+    filt = Filter([path(x) for x in a.path], a.invert_paths, moves,
+                  *(read_rules(x) if x else [] for x in (a.replace_text, a.replace_message)))
+
+    repo = Path(a.repo).resolve()
+    if not (repo / "_darcs").is_dir():
+        die(f"not a darcs repo: {repo}")
+    for x in ("_darcs.new", "_darcs.old"):
+        if (repo / x).exists():
+            die(f"{repo / x} exists, left by an interrupted run: check it and remove it")
+    if not a.yes and not sys.stdin.isatty():
+        die("it asks before rewriting REPO: run it in a terminal or pass --yes")
+
+    work = Path(tempfile.mkdtemp(prefix=NAME + "."))
+    try:
+        rewrite(a, repo, filt, work)
+    except BaseException:
+        shutil.rmtree(repo / "_darcs.new", ignore_errors=True)
+        print(f"{NAME}: work kept in {work}, with the unfiltered history", file=sys.stderr)
+        raise
+    shutil.rmtree(work)
+
+
+def rewrite(a, repo, filt, work):
+    darcs = Darcs(work)
+
+    def refuse_unrecorded():
+        out = darcs.run(repo, "whatsnew", "--summary", ok=(0, 1))
+        if out.strip() != b"No changes!":
+            die(f"REPO has unrecorded changes, record or revert them first:\n{text(out)[:1000]}")
+
+    refuse_unrecorded()
+    say(f"Reading {repo}")
+    original, new = work / "original", work / "new"
+    darcs.run(work, "clone", "--quiet", str(repo), str(original))
+    patches, hashes = darcs.history(original)
+    check_tags(patches)
+
+    # a dry run in memory: which patches change, and whether this program reads the history as darcs does
+    named = {x for p in patches for x in names(p)}
+    for x in filt.paths + [old for old, _ in filt.moves if old]:
+        if not any(inside(n, [x]) or inside(x, [n]) for n in named):
+            die(f"no patch of REPO ever had PATH: {x}")
+    first, tree = None, {}
+    for i, (p, before, tree) in enumerate(walk(darcs, original, patches, hashes)):
+        if first is None and (filt.tree(tree) != tree or filt.meta(p) != (p.name, p.author, p.date, p.comment)
+                              or not all(filt.keeps(x) and filt.rename(x) == x for x in names(p))):
+            first = i
+    real = read_tree(original)
+    if tree != real:
+        wrong = sorted(x for x in tree.keys() | real.keys() if tree.get(x, 0) != real.get(x, 0))
+        die(f"internal: the history read does not give REPO's files: {', '.join(wrong[:5])}")
+    if first is None:
+        say("Nothing to rewrite: the filter changes no patch")
+        return
+    final = tree
+
+    if first:   # what comes before the first change keeps its hashes
+        darcs.run(work, "clone", "--quiet", "--to-hash", hashes[first - 1], str(original), str(new))
+        if darcs.history(new)[1] != hashes[:first]:
+            shutil.rmtree(new)
+            first = 0
+    if not first:
+        form = (repo / "_darcs/format").read_text()
+        darcs.run(work, "init", "--quiet", next((f"--darcs-{n}" for n in "32" if f"darcs-{n}" in form), "--darcs-1"), str(new))
+    (new / "_darcs/prefs/boring").write_text("")   # it would refuse tracked files
+
+    replay, kept, heirs = None, [], {}   # heirs: a dropped patch -> its own dependencies
+    trees = walk(darcs, original, patches, hashes)
+    for i, p in enumerate(patches):
+        if i < first:
+            _, _, state = next(trees)
+            kept.append(i)
+            continue
+        if replay is None:
+            replay = Replay(darcs, new, filt.tree(state) if i else {})
+            state = dict(state) if i else {}
+        if sys.stdout.isatty():
+            print(f"\r\033[KReplaying patch {i + 1} of {len(patches)}", end="", flush=True)
+        name, author, date, comment = filt.meta(p)
+        rest = b"\n".join([name, *comment]) + b"\n"
+        if is_tag(p):
+            darcs.run(new, "tag", "--pipe", stdin=b"\n".join([date, author, name[4:], *comment]) + b"\n")
+            kept.append(i)
+            continue
+        replay.gone = {}
+        start, target = dict(state), dict(state)
+        read = binary_reader(darcs, original, p, hashes[i])
+        for q in p.prims:
+            apply(target, q, read)
+        target = filt.tree(target)
+        for n, q in enumerate(p.prims):
+            before = dict(state) if q[0] == "replace" else None
+            apply(state, q, read)
+            replay.follow(q, p.prims[n + 1:], before, target, filt)
+        if target == filt.tree(start) and not any(q[0] == "pref" for q in p.prims):
+            replay.become(target)
+            heirs[p.id] = p.deps
+            continue
+        replay.become(target)
+        deps, todo = set(), list(p.deps)
+        while todo:
+            d = todo.pop()
+            todo += heirs[d] if d in heirs else ()
+            deps |= set() if d in heirs else {d}
+        if deps:
+            now, digests = darcs.history(new)
+            index = {q.id: n for n, q in enumerate(patches)}
+            wanted = {digests[kept.index(index[d])] for d in deps}
+            darcs.record_with_deps(new, date, author, rest, wanted)
+        else:
+            darcs.run(new, "record", "--pipe", "--all", stdin=date + b"\n" + author + b"\n" + rest)
+        kept.append(i)
+    if sys.stdout.isatty():
+        print("\r\033[K", end="")
+    say(f"Replayed {len(patches) - first} patches; the {first} before them keep their hashes")
+
+    say("Checking")
+    result, digests = darcs.history(new)
+    if len(result) != len(kept):
+        die(f"internal: the new history has {len(result)} patches, not {len(kept)}")
+    old_trees = walk(darcs, original, patches, hashes)
+    new_trees = walk(darcs, new, result, digests)
+    place, seen_deps = dict(zip(kept, range(len(kept)))), {q.id: n for n, q in enumerate(result)}
+    index = {q.id: n for n, q in enumerate(patches)}
+    current, allowed = {}, {filt.rename(x) for x in named if filt.keeps(x)}
+    for i, (p, _, want) in enumerate(old_trees):
+        if i in place:
+            q, _, current = next(new_trees)
+            if (q.name, q.author, q.date, q.comment) != filt.meta(p):
+                die(f"internal: patch '{text(p.name)}' came out as '{text(q.name)}', by {text(q.author)}, {text(q.date)}")
+            if not is_tag(p):
+                got = {kept[seen_deps[d]] for d in q.deps}
+                direct = {index[d] for d in p.deps if index[d] in place}
+                if not direct <= got:
+                    die(f"internal: patch '{text(p.name)}' lost a dependency")
+        allowed |= current.keys()
+        if current != filt.tree(want):
+            die(f"internal: the files after patch '{text(p.name)}' are not the original's, filtered")
+    if read_tree(new) != filt.tree(final) or darcs.run(new, "whatsnew", "--summary", ok=(0, 1)).strip() != b"No changes!":
+        die("internal: the new repo's files are not the original's, filtered")
+    darcs.run(new, "check")
+    left = {x for q in result for x in names(q)} - allowed - {d for x in allowed for d in parents(x)}
+    if left:
+        die(f"the new history still names: {', '.join(sorted(left)[:10])}")
+    dump = darcs.run(new, "log", "-v", "--machine-readable")
+    left = sum(1 for old, _ in filt.rules + filt.messages if old.search(dump))
+    if left:   # in what the rule does not cover: a binary file, an author, a path, or only messages or only files
+        say(f"WARNING: {left} of the {len(filt.rules + filt.messages)} replacement rules still match something in the history")
+    tags = sum(map(is_tag, result))
+    say(f"The new history is the original's, filtered: files after each patch, names, authors, dates, order and {tags} tags")
+
+    say(f"{len(patches)} patches: {len(kept)} kept, {len(patches) - len(kept)} dropped (left with no change);"
+        f" {len(kept) - first} have a new hash")
+    if not a.yes:
+        print(f"Other clones of REPO must then be replaced, not pulled into or pushed from. Rewrite {repo}? [y/N] ", end="", flush=True)
+        if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+            die("nothing changed")
+
+    refuse_unrecorded()
+    target = filt.tree(final)
+    if filt.moves:   # an untracked file must not be written over
+        for x in read_names(repo) - final.keys():
+            if x in target and target[x] is not DIR or any(target.get(d, DIR) is not DIR for d in parents(x)):
+                die(f"an untracked file is where --path-rename puts another: {x}")
+    if darcs.history(repo)[1] != hashes:
+        die("REPO got new patches during the run: nothing changed, run it again")
+    now = datetime.datetime.now()
+    backup = Path(f"{repo}.bak-{now:%Y-%m-%d-%H%M%S}")
+    subprocess.run(["cp", "-a", "--reflink=auto", str(repo), str(backup)], check=True)
+    swap = repo / "_darcs.new"
+    subprocess.run(["cp", "-a", str(new / "_darcs"), str(swap)], check=True)
+    shutil.rmtree(swap / "prefs")
+    shutil.copytree(repo / "_darcs/prefs", swap / "prefs", symlinks=True)   # remotes, author, hooks
+    for x in ("index", "index.old"):
+        (swap / x).unlink(missing_ok=True)
+    if (repo / "_darcs/filter-repo").is_dir():
+        shutil.copytree(repo / "_darcs/filter-repo", swap / "filter-repo")
+    (swap / "filter-repo").mkdir(exist_ok=True)
+    with open(swap / "filter-repo/rehashed.tsv", "ab") as out:
+        for i, h in enumerate(hashes):
+            to = digests[place[i]] if i in place else "-"
+            if to != h:
+                out.write(b"\t".join([f"{now:%FT%T}\t{h}\t{to}".encode(), filt.meta(patches[i])[0]]) + b"\n")
+    lost = {x.name for x in (repo / "_darcs").iterdir()} - {x.name for x in swap.iterdir()} - {"index", "index.old", "patch_index", "lock"}
+    (repo / "_darcs").rename(repo / "_darcs.old")
+    swap.rename(repo / "_darcs")
+    aside = {}   # the files with a new name, with their permissions
+    for x in sorted(final, reverse=True):
+        full, to = repo / x, filt.rename(x) if filt.keeps(x) else ""
+        if final[x] is DIR:
+            if target.get(x, b"") is not DIR and not any(full.iterdir()):   # one with untracked files stays
+                full.rmdir()
+        elif not to:
+            full.unlink()
+        elif to != x:
+            aside[to] = full.rename(repo / "_darcs.old" / f"aside-{len(aside)}")
+    for x in sorted(target):
+        full = repo / x
+        if target[x] is DIR:
+            full.mkdir(exist_ok=True)
+        else:
+            if x in aside:
+                aside[x].rename(full)
+            if full.read_bytes() != target[x]:
+                full.write_bytes(target[x])
+    shutil.rmtree(repo / "_darcs.old")
+    say(f"Done. The original, with all it had, is in {backup}: delete it once REPO looks right")
+    if lost:
+        say(f"Only in the backup's _darcs: {', '.join(sorted(lost))}")
+
+
+def read_names(repo):
+    return {str((Path(d) / x).relative_to(repo)) for d, dirs, files in os.walk(repo)
+            if not inside(str(Path(d).relative_to(repo)), ["_darcs"]) for x in dirs + files}
+
+
+def read_tree(repo):
+    tree = {}
+    for d, dirs, files in os.walk(repo):
+        if Path(d) == repo:
+            dirs.remove("_darcs")
+        for x in dirs + files:
+            full = Path(d) / x
+            tree[str(full.relative_to(repo))] = full.read_bytes() if x in files else DIR
+    return tree
+
+
+if __name__ == "__main__":
+    main()

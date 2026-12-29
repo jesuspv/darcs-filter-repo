@@ -1,257 +1,137 @@
-# darcs-spinoff - Git Subtree Split Mimic for Darcs
+# darcs-filter-repo - Git Filter-Repo Mimic for Darcs
 
-Split files or directories out of a [darcs](https://darcs.net) repo into a repo of
-their own, with their whole history, like `git subtree split`. Or erase them from
-the history, like `git filter-repo --invert-paths`: a leaked secret, a huge file.
+Rewrite the whole history of a [darcs](https://darcs.net) repo through a filter, like
+[`git filter-repo`](https://github.com/newren/git-filter-repo): keep some paths, erase
+others, move them, or replace text.
 
 ```bash
-# lib/ becomes its own repo; REPO records its removal and keeps every hash
-darcs-spinoff REPO ../lib
+# erase files from the history, even if deleted long ago
+darcs-filter-repo --path etc/secrets.yaml --path huge.iso --invert-paths REPO
 
-# the same, and its history leaves REPO too
-darcs-spinoff --prune REPO ../lib
+# erase a password that is inside the code: rules.txt holds "hunter2==>REDACTED"
+darcs-filter-repo --replace-text rules.txt REPO
 
-# no new repo: just erase a secret from the history, even if deleted long ago
-darcs-spinoff --prune REPO /dev/null etc/secrets.yaml
+# lib/ becomes its own repo, with its history
+darcs clone REPO lib-repo
+darcs-filter-repo --subdirectory-filter lib lib-repo   # or --path lib, to keep it in lib/
+cd REPO && rm -r lib && darcs record --all -m "Remove lib, now in its own repo" lib
 ```
 
-- **Any path**: files or directories, at any depth, there today or only in the
-  history.
-- **The history stays real**: names, authors, dates, comments and moves are kept, and
-  so are REPO's tags. `--prune` splits the patches that also touch other files.
-- **Checked before REPO changes**: it all happens on a copy, and trees, tags and
-  dates are compared with the original's first. `--prune` also keeps a backup.
+- **The history stays real**: names, authors, dates, comments, order, tags, moves,
+  token replaces and `--ask-deps` dependencies are kept.
+- **Only darcs commands** build the new history: `record --pipe`, `move`, `tag`...
+- **Checked before REPO changes**: the files after every patch, not only the last one, are
+  compared with the original's, filtered. The original is kept as a backup.
 
-`--prune` gives new hashes to part of the history: see [Which mode](#which-mode)
-before using it on a repo with other clones. After erasing a secret, delete the
-backup and the darcs caches too, and change the secret.
-
-From `darcs-spinoff --help`:
+From `darcs-filter-repo --help`:
 
 ```
-darcs-spinoff - git subtree split mimic for darcs, optionally pruning the parent's history
+darcs-filter-repo - git filter-repo mimic for darcs
 
 Usage:
-  darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST [PATH...]
-  darcs-spinoff --help
+  darcs-filter-repo [--path PATH]... [--invert-paths] [--path-rename OLD:NEW]...
+                    [--subdirectory-filter DIR] [--replace-text FILE]
+                    [--replace-message FILE] [-y|--yes] REPO
+  darcs-filter-repo --help
 
-PATH: a file or directory of REPO, at any depth, there today or only in the history; DEST's
-name when none is given. Builds in DEST a new repo, the spinoff, holding the PATHS with
-their whole history and nothing else (no tags: REPO's tags are versions of the whole REPO),
-and takes the PATHS out of REPO.
-Everything is built and checked in a temporary directory first (kept if the run fails);
-REPO changes only at the end, and only if it got no new patch meanwhile.
-
-With /dev/null as DEST no spinoff is made: the PATHS are only taken out of REPO. The run
-stops if they hold anything not recorded (edits, or untracked files, boring ones
-included), as it would be lost.
-
-Modes:
-  default   REPO gets one more patch, "Remove PATHS, spun off to their own repo": every
-            hash is kept, and the PATHS' history stays in REPO (clone it with
-            darcs clone --lazy to leave that history behind).
-  --prune   the PATHS' patches leave REPO's history. Mixed patches (touching the PATHS
-            and something else) are split, and a changed patch is a new patch: they,
-            every patch depending on them and the tags that contained a PATHS patch get
-            new hashes, so other clones of REPO must then be replaced. Asks before
-            rewriting REPO when any hash changes (-y, --yes: do not ask), keeps the
-            original in REPO.bak-DATE, and appends old -> new hashes to
-            REPO/_darcs/spinoff/rehashed.tsv.
+Rewrites the whole history of REPO through a filter: every patch is replayed, oldest first,
+into a new repo, with only the changes that pass. Names, authors, dates, comments, order,
+tags, moves and explicit dependencies are kept. A patch left with no change is dropped.
 
 Options:
-  --exact-order  with --prune, keep the original order of every patch, not only of the
-                 tags (one more pull per run of patches the rebase left in order)
-  -y, --yes      with --prune, rewrite REPO without asking
+  --path PATH          keep only PATH, a file or directory at any depth, there today or only
+                       in the history. Repeat it for more. A PATH is a name: a file renamed
+                       to or from it is only kept while it has that name.
+  --invert-paths       keep everything but the PATHs
+  --path-rename OLD:NEW
+                       put what is at OLD, a file or directory, at NEW. An empty OLD or NEW
+                       is the root. The first rule that matches a path is used. --path goes
+                       before it: it takes the names that REPO has.
+  --subdirectory-filter DIR
+                       keep only DIR and make it the root: --path DIR --path-rename DIR:
+  --replace-text FILE  replace text in the files' contents. One rule per line, applied in
+                       order: OLD==>NEW, or OLD alone to put ***REMOVED***. OLD is literal,
+                       or a Python regex after "regex:", with \1 groups in NEW. Binary files
+                       are left as they are.
+  --replace-message FILE
+                       the same, in the names and comments of patches and tags
+  -y, --yes            rewrite REPO without asking
+  -h, --help           show this help
 
-The spinoff's patches are REPO's, replayed: same names, authors, dates and comments, moves
-and replaces kept, restricted to the PATHS. The PATHS move to DEST as they are, untracked
-files included; the spinoff keeps them at the same paths, parent directories included.
+The first patch the filter changes and all those after it get new hashes, so the other clones
+of REPO must be replaced: pushing from one would bring the old history back.
 
-Guarantees (checked before REPO changes; exit status 0 only when all hold):
-  - spinoff tree == the PATHS of REPO, and the spinoff passes darcs check
-  - --prune: REPO's tree == its old tree without the PATHS (tracked files, by exact path)
-  - --prune: no patch left in REPO's history touches the PATHS
-  - --prune: each tag's tree == the old tag's tree without the PATHS
-  - --prune: every patch keeps its date, every tag stays in place (no patch before a
-    tag came after it), and with --exact-order every patch keeps its order
---prune also lists its impact on REPO: what the split patches kept outside the PATHS,
-file by file, and how many patches get a new hash.
-
-See README.md for how it works, its limits, and darcs gotchas.
+The new history is built and compared with the filtered original, patch by patch, in a temporary
+directory (TMPDIR, kept if the run fails). REPO changes only at the end, after asking. The
+original is left in REPO.bak-DATE, and the old -> new hashes in REPO/_darcs/filter-repo/rehashed.tsv.
 ```
 
-## Which mode
+## Do you need it?
 
-A spinoff either keeps every hash or removes the PATHS' history, not both:
-pruning a mixed patch changes it, and a changed patch is a new patch, as is every
-patch rebase moves past it.
+If the patches that touch `lib` touch nothing else, darcs alone can take them out,
+and they stay the same patches: both repos can go on exchanging them.
 
-|                                | default                         | `--prune`                                   |
-|--------------------------------|---------------------------------|---------------------------------------------|
-| REPO's hashes                  | all kept, tags included         | mixed patches, their dependents, lost tags change |
-| the PATHS' history in REPO     | stays (`darcs clone --lazy` skips it) | gone                                  |
-| other clones of REPO           | pull as usual                   | replace them                                |
-| use when                       | hashes were published, or size is all that matters | the content must really go (a leaked secret, code under another license) |
+```bash
+darcs init lib-repo && cd lib-repo
+darcs pull --all --matches 'touch ^lib/' REPO
+```
 
-`/dev/null` as DEST makes no spinoff, in either mode: `--prune REPO /dev/null PATH`
-only cleans a leaked secret out of the history, and without `--prune` it only
-records the `Remove` patch. For a secret, `REPO.bak-DATE`, the other clones and
-the darcs caches (`~/.cache/darcs`) still hold it.
+A patch that also touches something else comes whole, with all it depends on. This
+tool is for that case, as it keeps only a part of each patch. That makes it another
+patch, with another hash.
 
-`--prune` may leave patches in another order between two tags, and says how many.
-darcs does not mind; add `--exact-order` if people or tools read `darcs log` in
-order, as a changelog does. It is slower: 42 minutes instead of 20 on a Raspberry
-Pi, for a repo of 1,200 patches with 487 out of order.
+## After erasing a secret
 
-Without mixed patches `--prune` splits nothing: only the tags after the first
-PATHS patch get new hashes, recreated with their name and date.
-
-## Terms
-
-- **PATHS**: the files and directories to spin off, at any depth.
-- **mixed patch**: a patch touching the PATHS and something else, split into its
-  **PATHS half** and its **other half**.
-- **dependents**: the later patches that do not commute past a given patch.
-- **untangled**: with `--prune`, a copy of REPO with every mixed patch split,
-  so no patch crosses the PATHS' boundary.
-- **spinoff**: the new repo in DEST, with the PATHS' patches only, and no tags:
-  a darcs tag stands for the whole repo and depends on every earlier patch, so
-  REPO's tags would drag REPO's whole history along, and would name versions of
-  REPO, not of the PATHS.
-- **lost tag**: with `--prune`, a tag that contained one of the PATHS' patches;
-  recreated with its name and date.
+These still hold it: `REPO.bak-DATE`, the other clones, the darcs caches
+(`~/.cache/darcs`) and any snapshot or build made from the repo. And do not push from an
+old clone: that brings the secret back. Change the secret if anybody could have read it.
 
 ## How it works
 
-1. **Build the spinoff** by replaying, oldest first, each patch touching the
-   PATHS into an empty repo: read its primitive changes in darcs's own format
-   (`darcs log -v --machine-readable --hash P`), apply the ones inside the PATHS
-   (`addfile`, `adddir`, `rmfile`, `rmdir`, `move` through `darcs move`, `hunk`
-   by editing the file, `replace` through `darcs replace`, `binary` by taking the
-   file from `darcs show contents --hash P`), then `darcs record --pipe` with P's
-   name, author, date and comment. The parent directories of a nested PATH come
-   from patches outside the PATHS, so they are added with its first file. A plain `darcs pull --matches 'touch PATH'`
-   from REPO cannot do it: each mixed patch would come whole, with everything it
-   depends on, which can be most of REPO.
-2. With `--prune`, **untangle** a copy of REPO in a single `darcs rebase`:
-   `suspend --hash` the oldest mixed patch (its dependents follow), then for
-   each mixed patch P in order, unsuspend P (its suspended dependencies come
-   with it), `amend --unrecord` the PATHS half and record it as `NAME [PATHS]`
-   with P's date and author; unsuspend the rest at the end. The other half keeps
-   P's name, date and author, so the tags still contain it.
-3. With `--prune`, **obliterate** the PATHS' patches, newest first, on a copy of
-   the untangled repo, then **build the new REPO** in an empty repo,
-   walking the original's tags in order: pull the patches of each range, then
-   recreate the tag with `darcs tag --pipe` (its original date and author) or
-   pull it if it was not lost. Each tag lands after its range, as a changelog
-   with version headings needs. Pulling never changes a hash.
-4. **Verify** the guarantees listed in `--help`: trees are compared as sorted
-   lists of paths and SHA-1 sums, cut by exact path prefix.
-5. **Change REPO**, if it got no new patch meanwhile: record the `Remove` patch,
-   or (`--prune`, after asking) copy REPO to `REPO.bak-DATE` with
-   `cp --reflink=auto`, check that no add, move or remove is pending (those live
-   in `_darcs`), and swap in the new `_darcs`, keeping REPO's `prefs`. Then move
-   the PATHS to DEST and give DEST the spinoff's `_darcs`. Only `_darcs` is
-   swapped, so the files darcs does not track stay where they are.
-
-Without `--prune` run time grows with the number of patches touching the PATHS
-(one replay each). `--prune` adds the rebase, which grows with the patches after
-the oldest mixed one, and the rebuild, which grows with the size of the history
-(each pull reads it). At its peak the temporary directory holds 6 copies of
-REPO with `--prune`, 1 without; copies inside it are `cp -a`, so the only
-`darcs clone` is the first.
-
-## After the run
-
-- **Other halves** (`--prune`): a change to a file outside the PATHS is never
-  split out, even when it only concerns them (a line about them in
-  `AGENTS.md`): it stays in REPO. The run lists each other half file by file;
-  remove what only concerned the PATHS with a normal patch. Patch messages stay
-  as history.
-- **The spinoff's shared files**: the spinoff only gets the PATHS. Write what it
-  needs from REPO's shared files (the conventions of the root `AGENTS.md`, a
-  `boring` entry) as new patches there.
-- **Other clones** (`--prune`): they still have the old patches, and a pull never
-  removes any: replace them. `_darcs/spinoff/rehashed.tsv` keeps, per line, the
-  date, the PATHS, the old and the new hash and the name of every rewritten
-  patch, appended run after run, so a hash rewritten twice is followed by
-  looking its new hash up again.
-- **Undo** (`--prune`): put `REPO.bak-DATE` back. Default mode: unrecord the
-  `Remove` patch and move the PATHS back from DEST.
-- **The spinoff at its root**: to have a single spun-off directory there,
-  `darcs move DIR/* . && darcs record -m "Move DIR to the repo root"` (with
-  `shopt -s dotglob` for its dotfiles).
+1. **Read** the history once, with `darcs log -v --machine-readable`, and replay it in
+   memory. If the result is not REPO's files, stop: something was read wrong.
+2. **Find the first patch the filter changes.** Those before it are cloned as they are,
+   hashes included.
+3. **Replay the rest** in the new repo: make the patch's moves, replaces and preferences
+   with darcs's own commands, write the files as the filtered original has them, and
+   record with the original's name, author, date and comment. Tags are made again with
+   `darcs tag --pipe`.
+4. **Check**: read the new history in the same way, and compare the files after every
+   patch and its metadata with the original's, filtered. Run `darcs check`.
+5. **Change REPO**, after asking: copy it to `REPO.bak-DATE` and swap `_darcs`,
+   keeping its `prefs` (remotes, hooks). Untracked files stay.
 
 ## Limits
 
-Checked before anything is built, unless noted:
+- REPO must have no unrecorded changes.
+- Patches in conflict (`conflictor` or `merger` in `darcs log -v`) are not supported.
+  Duplicates are: the change had already been made, so there is nothing to replay.
+- A tag must hold every patch before it in the log.
+- Hunks are found again by `darcs record`: the files are the same, but a change may be
+  split into hunks in another way.
+- No rule touches binary files, authors or file names. The run warns if one still matches
+  something in the new history.
+- When `--path-rename` joins or splits directories, a move of the history may come out as
+  files removed and added.
 
-- PATHS must be named by some patch, and not `_darcs`.
-- With `/dev/null` as DEST, the PATHS must hold nothing unrecorded: no edits, no
-  untracked files.
-- DEST must not exist, and its parent must be a writable directory on REPO's
-  file system: the PATHS move there by rename, which cannot fail halfway.
-- Default mode needs a darcs author, when a PATH is there today, for the `Remove` patch (`DARCS_EMAIL`,
-  `EMAIL`, `_darcs/prefs/author` or `~/.darcs/author`). If recording it still
-  fails, the PATHS are moved back and REPO is left as it was.
-- `--prune` refuses a REPO with pending changes (adds, moves, removes, replaces,
-  setprefs: what `darcs whatsnew` shows beyond plain edits), since they live in
-  the `_darcs` it replaces; this one is checked just before changing REPO.
-- A `REPO/_darcs.new` or `REPO/_darcs.old` left by an interrupted run aborts the run: check it and
-  remove it.
-- The spinoff and the new REPO keep REPO's patch format (darcs-1, -2 or -3).
-- A move across the PATHS' boundary aborts the run, the rename of a parent directory
-  while it holds a PATH included.
-- A PATH deleted without recording it, or with a symlink among its parent
-  directories, aborts the run.
-- An untracked file at a PATH that is only in the history stays in REPO.
-- A patch of the PATHS that darcs marks as conflicting or duplicate (old merges)
-  aborts the run, unless DEST is `/dev/null`: replaying it in the spinoff would
-  apply its change twice.
-- `--prune` only: a nested PATH whose parent directory was renamed, or deleted after
-  holding it, aborts: that patch depends on the PATH's, or changes their names.
-- `--prune` only: a mixed patch whose dependents are marked so aborts,
-  since rebase cannot replay them; a PATH that was in the repo's first patch
-  usually hits this, since every later patch depends on it, and the spinoff is
-  still possible without `--prune`. So does a mixed patch whose name is not
-  unique in REPO: rebase selects patches by name. Both are checked before the
-  rebase.
+## Compared with git filter-repo
 
-## Darcs gotchas behind the code
+| Change | `git filter-repo` | Here |
+|---|---|---|
+| Keep or erase paths | `--path`, `--invert-paths` | yes |
+| Move paths, or make a directory the root | `--path-rename`, `--subdirectory-filter` | yes, by whole path components |
+| Put all in a subdirectory | `--to-subdirectory-filter` | `--path-rename :DIR` |
+| Replace text in files | `--replace-text` | yes, without `glob:` rules |
+| Replace text in messages | `--replace-message` | yes, without `glob:` rules |
+| Choose paths by pattern, or from a file | `--path-glob`, `--path-regex`, `--paths-from-file` | not yet |
+| Change authors | `--mailmap` | not yet |
+| Rename tags | `--tag-rename` | not yet (`--replace-message` can) |
+| Erase big files | `--strip-blobs-bigger-than` | not yet |
+| Report what is in the history | `--analyze` | not yet |
+| Python code as a filter | `--*-callback` | not yet |
+| Choose branches | `--refs` | does not apply: a darcs branch is a repo |
 
-- `-p` / `--match` in `suspend` and `obliterate` only see patches after the last
-  tag; `--hash` searches the whole history.
-- Suspended patches get new hashes, so `--hash` cannot find them: select them
-  with `--match 'exact "NAME"'`. Patches are tracked by (author, date, name)
-  across rebase.
-- `darcs log PATH` follows the file there today: the patches of an older file,
-  deleted at the same path, are missing. The PATHS' patches are found by name in
-  the summaries of the whole history instead.
-- `record` and `amend --unrecord` limited to a path also take the `adddir` of its
-  parent directories: after a split they are put back in the other half, by editing
-  `_darcs/patches/pending`.
-- `rebase unsuspend` and `amend` stamp today's date unless given `--keep-date`.
-- Each patch by another author asks `You're not AUTHOR! ... anyway?`: `yes` on
-  stdin.
-- Tags depend on every earlier patch: suspending an old patch suspends every
-  later tag.
-- `darcs optimize reorder` only cleans the latest tag.
-- `rebase unsuspend` of patches with `duplicate='true'` or `conflict='true'` in
-  their XML summary fails with `We have conflicts!` and leaves conflict markers
-  in the working tree. `darcs obliterate --dry-run --xml-output --hash P` lists
-  P's dependents in a second or two, which is how the run checks beforehand.
-- `darcs add --boring` writes each add twice into the pending patch (darcs
-  2.18.5), and the recorded patch is broken (`darcs check`: `Found broken
-  patches`). The spinoff is built with an empty `boring`, REPO's copied after.
-- `darcs log -v --machine-readable` gives a patch's primitives in darcs's own
-  format (paths with `\32\` for spaces, comments inside the `[...]` header), but
-  without binary contents; darcs-3 adds a `hash N ...` line before each
-  primitive. `DARCS_DONT_ESCAPE_ANYTHING=1` keeps lines as they are. `darcs diff`
-  goes through the user's diff command and is no use for this.
-- `darcs log --xml-output`: a fresh clone prints `Creating a patch index` to
-  stdout first, comments may hold unescaped control chars (a NUL), and file
-  arguments resolve against the cwd, not `--repodir`. `darcs show tags` takes no
-  `--repodir`.
+Kept here, and unknown to git: moves, token replaces and explicit dependencies.
 
 # Tests
 
@@ -261,10 +141,10 @@ Checked before anything is built, unless noted:
 
 I would encourage you to install the command with
 [`nix`](https://nixos.org/download/), and nix flakes in particular. In this way,
-you can run it with `nix run github:jesuspv/darcs-spinoff` or use [Home
+you can run it with `nix run github:jesuspv/darcs-filter-repo` or use [Home
 Manager](https://github.com/nix-community/home-manager) nixpkgs overlays to have
 it installed in your home, for instance.
 
-Otherwise, copy the self-contained script `darcs-spinoff` to some directory in
-your `$PATH` and confirm you have `bash`, `coreutils`, `darcs`, `diffutils`,
-`grep`, `sed` and `python3` installed before running.
+Otherwise, copy the self-contained script `darcs-filter-repo` to some directory in
+your `$PATH` and confirm you have `coreutils`, `darcs` and `python3` installed
+before running.
