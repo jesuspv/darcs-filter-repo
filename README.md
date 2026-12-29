@@ -1,8 +1,30 @@
 # darcs-spinoff - Git Subtree Split Mimic for Darcs
 
-Like `git subtree split`, for darcs: some paths of a repo move, with their whole
-history, to a new repo of their own. With `--prune` their history also leaves the
-parent repo, like `git filter-repo --invert-paths`.
+Split files or directories out of a [darcs](https://darcs.net) repo into a repo of
+their own, with their whole history, like `git subtree split`. Or erase them from
+the history, like `git filter-repo --invert-paths`: a leaked secret, a huge file.
+
+```bash
+# lib/ becomes its own repo; REPO records its removal and keeps every hash
+darcs-spinoff REPO ../lib
+
+# the same, and its history leaves REPO too
+darcs-spinoff --prune REPO ../lib
+
+# no new repo: just erase a secret from the history, even if deleted long ago
+darcs-spinoff --prune REPO /dev/null etc/secrets.yaml
+```
+
+- **Any path**: files or directories, at any depth, there today or only in the
+  history.
+- **The history stays real**: names, authors, dates, comments and moves are kept, and
+  so are REPO's tags. `--prune` splits the patches that also touch other files.
+- **Checked before REPO changes**: it all happens on a copy, and trees, tags and
+  dates are compared with the original's first. `--prune` also keeps a backup.
+
+`--prune` gives new hashes to part of the history: see [Which mode](#which-mode)
+before using it on a repo with other clones. After erasing a secret, delete the
+backup and the darcs caches too, and change the secret.
 
 From `darcs-spinoff --help`:
 
@@ -75,6 +97,11 @@ patch rebase moves past it.
 only cleans a leaked secret out of the history, and without `--prune` it only
 records the `Remove` patch. For a secret, `REPO.bak-DATE`, the other clones and
 the darcs caches (`~/.cache/darcs`) still hold it.
+
+`--prune` may leave patches in another order between two tags, and says how many.
+darcs does not mind; add `--exact-order` if people or tools read `darcs log` in
+order, as a changelog does. It is slower: 42 minutes instead of 20 on a Raspberry
+Pi, for a repo of 1,200 patches with 487 out of order.
 
 Without mixed patches `--prune` splits nothing: only the tags after the first
 PATHS patch get new hashes, recreated with their name and date.
