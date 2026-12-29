@@ -164,23 +164,26 @@ Checked before anything is built, unless noted:
   untracked files.
 - DEST must not exist, and its parent must be a writable directory on REPO's
   file system: the PATHS move there by rename, which cannot fail halfway.
-- Default mode needs a darcs author for the `Remove` patch (`DARCS_EMAIL`,
+- Default mode needs a darcs author, when a PATH is there today, for the `Remove` patch (`DARCS_EMAIL`,
   `EMAIL`, `_darcs/prefs/author` or `~/.darcs/author`). If recording it still
   fails, the PATHS are moved back and REPO is left as it was.
 - `--prune` refuses a REPO with pending changes (adds, moves, removes, replaces,
   setprefs: what `darcs whatsnew` shows beyond plain edits), since they live in
   the `_darcs` it replaces; this one is checked just before changing REPO.
-- A `REPO/_darcs.new` left by an interrupted run aborts the run: check it and
+- A `REPO/_darcs.new` or `REPO/_darcs.old` left by an interrupted run aborts the run: check it and
   remove it.
 - The spinoff and the new REPO keep REPO's patch format (darcs-1, -2 or -3).
 - A move across the PATHS' boundary aborts the run, the rename of a parent directory
   while it holds a PATH included.
+- A PATH deleted without recording it, or with a symlink among its parent
+  directories, aborts the run.
 - An untracked file at a PATH that is only in the history stays in REPO.
-- So does a patch of the PATHS that darcs marks as conflicting or duplicate (old
-  merges): replaying it would apply its change twice.
+- A patch of the PATHS that darcs marks as conflicting or duplicate (old merges)
+  aborts the run, unless DEST is `/dev/null`: replaying it in the spinoff would
+  apply its change twice.
 - `--prune` only: a nested PATH whose parent directory was renamed, or deleted after
   holding it, aborts: that patch depends on the PATH's, or changes their names.
-- `--prune` only: a mixed patch whose dependents include such patches aborts,
+- `--prune` only: a mixed patch whose dependents are marked so aborts,
   since rebase cannot replay them; a PATH that was in the repo's first patch
   usually hits this, since every later patch depends on it, and the spinoff is
   still possible without `--prune`. So does a mixed patch whose name is not

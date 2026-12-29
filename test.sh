@@ -75,6 +75,7 @@ case_moved_parent() {
    (cd r; darcs move -q conf etc; record "Rename conf")
    refuse "move across the PATHS boundary in 'Rename conf'" r s etc/sub
    refuse "move across the PATHS boundary in 'Rename conf'" r s conf/sub
+   refuse "move across the PATHS boundary in 'Rename conf'" r s conf/sub etc/sub
    refuse "renamed or deleted, in: Rename conf" --prune --yes r s conf/key
    run r s conf/key   # already deleted when conf was renamed
    secret s || fail "no history"
@@ -123,6 +124,37 @@ case_prune_edit_and_new_parent() {
    run --prune --yes r s lib/key new/key
    (cd r; ! darcs log -v | grep -qE 'SECRET[789]') || fail "secret left in the history"
    [[ $(cat r/app r/new/app) == $'a\nb\nc\nn' ]] || fail "changes lost"
+}
+
+case_failed_copy() {   # the new _darcs does not fit on the disk
+   mkdir bin; printf '#!%s\n[[ ${!#} != _darcs.new ]] || exit 1\nexec %s "$@"\n' "$BASH" "$(type -P cp)" > bin/cp; chmod +x bin/cp
+   PATH=$PWD/bin:$PATH refuse "work kept in" --prune --yes r /dev/null lib
+   [[ -e r/lib/x && $(names r) == "$(names ../repo)" && ! -e r/_darcs.new ]] || fail "left half done"
+   [[ -z $(ls -d r.discard-* 2>/dev/null) ]] || fail "left behind: $(ls)"
+}
+
+case_links() {
+   mv r/conf shared; ln -s ../shared r/conf; echo live >> shared/sub/db
+   refuse "is a symlink today: conf/sub/db" r /dev/null conf/sub/db
+   grep -q live shared/sub/db || fail "deleted through the link"
+   rm r/app; ln -s lib/x r/app; printf 'record prehook false\nrecord run-prehook\n' > r/_darcs/prefs/defaults
+   refuse "put back as it was" r s app
+   [[ -L r/app && ! -e s ]] || fail "link lost"
+}
+
+case_odd_names() {
+   (cd r; echo n > "lib/$(printf 'a\xf1o')"; mkdir lib/ro; echo r > lib/ro/f; record "Add odd names"; chmod a-w lib/ro)
+   cp -a r r2
+   run r s lib lib ./lib/
+   [[ -e s/lib/ro/f && ! -e r/lib ]] || fail "$(ls s)"
+   run r2 /dev/null lib
+   [[ ! -e r2/lib && -z $(ls -d r2.discard-* 2>/dev/null) ]] || fail "left behind: $(ls)"
+   chmod -R u+w s
+}
+
+case_unrecorded_deletion() {
+   rm r/lib/x r/app
+   refuse "deleted but not recorded, record or revert it first: app" r s app
 }
 
 (fixture)

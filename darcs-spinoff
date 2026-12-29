@@ -134,7 +134,8 @@ def touching(xml, *paths):
         for e in p.iter("move"):
             a, b = (e.get(k).removeprefix("./") for k in ("from", "to"))
             moved = {x: b + x[len(a):] for x in seen | {a} if inside(x, [a])}
-            if any(inside(x, paths) != inside(y, paths) for x, y in moved.items()):
+            # a PATH renamed with its parent directory too: the patch does not name it
+            if not (inside(a, paths) and inside(b, paths)) and any(inside(x, paths) for xy in moved.items() for x in xy):
                 sys.exit(f"move across the PATHS boundary in '{p.findtext('name')}': not handled")
             seen = {x for x in seen if not inside(x, [a])} | set(moved.values())
         gone = {e.text.strip().removeprefix("./") for t in ("remove_file", "remove_directory") for e in p.iter(t)}
@@ -291,6 +292,7 @@ def tag_index(ps, tag):
 
 def main():
     cmd, *a = sys.argv[1:]
+    sys.stdout.reconfigure(errors="surrogateescape")   # file names need not be UTF-8
     if cmd == "diagnose":
         diagnose(*a)
     elif cmd == "touching":
@@ -401,7 +403,7 @@ def main():
                     out.append(f"o {x}")
                 else:
                     out.append(f"f {hashlib.sha1(open(full, 'rb').read()).hexdigest()} {x}")
-        emit(sorted(out))
+        emit(sorted(out) + ["~end"])   # sorts last, for comm
     elif cmd == "replayable":
         # names of the patches whose summary darcs marks conflict='true' or duplicate='true'
         bad = [p.findtext("name") for p in patches(a[0])
@@ -489,7 +491,10 @@ py() {
 
 same-tree() { # MESSAGE LIST_A LIST_B: say MESSAGE when the tree lists match, else show the difference
    tick-stop
-   if diff "$2" "$3" > "$OUT/tree.diff"; then
+   cat "$2" > "$OUT/tree.a"; cat "$3" > "$OUT/tree.b"
+   # a list cut short by a failure must not count as equal
+   [[ $(tail -n 1 "$OUT/tree.a") == "~end" && $(tail -n 1 "$OUT/tree.b") == "~end" ]] || die "internal: listing a tree failed"
+   if diff "$OUT/tree.a" "$OUT/tree.b" > "$OUT/tree.diff"; then
       echo "$1"
    else
       printf 'NOT %s:\n' "$1"; head -20 "$OUT/tree.diff" | sed 's/^/  /'; return 1
@@ -525,7 +530,8 @@ tick-stop() { # [DURATION]: end the ticking line, with DURATION when the step is
    if [[ -n ${1:-} ]]; then printf '\r\033[K%s (%s)\n' "$STEP" "$1"; else printf '\r\033[K%s\n' "$STEP"; fi
 }
 
-usage() {
+usage() { # [MESSAGE]
+   [[ -z ${1:-} ]] || printf '%s: %s\n' "$SCRIPT_NAME" "$1" >&2
    printf 'Usage: %s [--prune] [--exact-order] [-y|--yes] REPO DEST [PATH...]  (--help for help)\n' "$SCRIPT_NAME" >&2
    exit 2
 }
@@ -538,7 +544,9 @@ repo-unchanged() {
 
 put-back() { # MESSAGE: return what was moved to DEST, and stop
    local x
-   for x in "${LIVE[@]}"; do [[ ! -e $DEST/$x ]] || mv "$DEST/$x" "$REPO/$x"; done
+   for x in "${LIVE[@]}"; do   # -L: a link may dangle in DEST
+      [[ ! -e $DEST/$x && ! -L $DEST/$x ]] || mv "$DEST/$x" "$REPO/$x" || die "$1, and cannot put $x back: it is in $DEST"
+   done
    rm -rf "$DEST"
    die "$1, REPO put back as it was"
 }
@@ -567,9 +575,9 @@ while [[ ${1:-} == -* ]]; do
    shift
 done
 [[ $# -ge 2 ]] || usage
-[[ -z $EXACT || -n $PRUNE ]] || die "--exact-order needs --prune"
+[[ -z $EXACT || -n $PRUNE ]] || usage "--exact-order needs --prune"
 DISCARD=; [[ $2 != /dev/null ]] || DISCARD=1
-[[ -z $DISCARD || $# -gt 2 ]] || die "with /dev/null, say which PATHS"
+[[ -z $DISCARD || $# -gt 2 ]] || usage "with /dev/null, say which PATHS"
 REPO=$(realpath "$1"); DEST=$(realpath -m "$2"); shift 2
 [[ -z $DISCARD ]] || DEST=$REPO.discard-$$   # the PATHS wait here until the run ends well
 [[ $# -gt 0 ]] || set -- "$(basename "$DEST")"   # no PATH: the one DEST is named after
@@ -579,6 +587,7 @@ for x; do   # relative to REPO's root, normalized: no ./, no trailing /, no ..
    x=$(realpath -ms --relative-to="$REPO" "$REPO/$x")
    [[ $x != . && $x != .. && $x != ../* ]] || die "PATH must be inside REPO: $x"
    [[ $x != _darcs ]] || die "PATH cannot be _darcs"
+   for y in "${PATHS[@]}"; do [[ $x != "$y" ]] || continue 2; done
    PATHS+=("$x")
 done
 for i in "${!PATHS[@]}"; do   # one inside another adds nothing, and would be moved twice
@@ -592,11 +601,9 @@ REMOVE="Remove $LABEL"; [[ -n $DISCARD ]] || REMOVE+=", spun off to their own re
 [[ -d $(dirname "$DEST") && -w $(dirname "$DEST") ]] || die "DEST's parent must be a writable directory: $(dirname "$DEST")"
 # the PATHS move by rename: a copy across file systems could fail halfway
 [[ $(stat -c %d "$REPO") == $(stat -c %d "$(dirname "$DEST")") ]] || die "DEST must be on REPO's file system"
-[[ ! -e $REPO/_darcs.new ]] || die "REPO/_darcs.new exists, left by an interrupted run: check it and remove it"
-if [[ -z $PRUNE ]]; then   # the Remove patch needs an author, found the way darcs does
-   [[ -s $REPO/_darcs/prefs/author || -n ${DARCS_EMAIL:-} || -n ${EMAIL:-} || -s ${HOME:-/nonexistent}/.darcs/author ]] \
-      || die "no darcs author configured for the Remove patch (DARCS_EMAIL, ~/.darcs/author)"
-fi
+for x in _darcs.new _darcs.old; do
+   [[ ! -e $REPO/$x ]] || die "REPO/$x exists, left by an interrupted run: check it and remove it"
+done
 case $(cat "$REPO/_darcs/format") in   # the spinoff and the new REPO in REPO's own patch format
    *darcs-3*) FORMAT=--darcs-3 ;;
    *darcs-2*) FORMAT=--darcs-2 ;;
@@ -604,14 +611,18 @@ case $(cat "$REPO/_darcs/format") in   # the spinoff and the new REPO in REPO's 
 esac
 [[ -n $PRUNE && -z $YES && ! -t 0 ]] && die "--prune asks before rewriting REPO: run it in a terminal or pass --yes"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/darcs-spinoff.XXXXXX")
-trap 'rc=$?; tick-stop; [[ $rc -eq 0 ]] || printf "%s: work kept in %s\n" "$SCRIPT_NAME" "$OUT" >&2' EXIT
+NEW=
+trap 'rc=$?; tick-stop; [[ $rc -eq 0 || -z $NEW ]] || rm -rf "$NEW"; [[ $rc -eq 0 ]] || printf "%s: work kept in %s\n" "$SCRIPT_NAME" "$OUT" >&2' EXIT
 
 step "Cloning $REPO"
 darcs-quiet clone "$REPO" "$OUT/original"   # the only darcs clone: copies inside OUT use cp -a
 cp "$OUT/original/_darcs/prefs/boring" "$OUT/boring"
 LIVE=()   # the PATHS REPO tracks today: an untracked file at one only in the history stays in REPO
 for x in "${PATHS[@]}"; do
-   [[ -e $OUT/original/$x && -e $REPO/$x ]] || continue
+   [[ -e $OUT/original/$x ]] || continue
+   d=$(dirname "$REPO/$x")
+   [[ ! -e $d || $(realpath "$d") == "$d" ]] || die "a parent directory of PATH is a symlink today: $x"
+   [[ -e $REPO/$x || -L $REPO/$x ]] || die "PATH deleted but not recorded, record or revert it first: $x"
    # moving a directory writes in it too
    [[ -w $REPO/$(dirname "$x") && ( ! -d $REPO/$x || -w $REPO/$x ) ]] || die "no permission to move $x out of REPO"
    [[ $(stat -c %d "$REPO/$x") == $(stat -c %d "$REPO") ]] || die "PATH on another file system: $x"
@@ -619,6 +630,10 @@ for x in "${PATHS[@]}"; do
 done
 log-xml "$OUT/original" --summary > "$OUT/original.xml"
 
+if [[ -z $PRUNE && ${#LIVE[@]} -gt 0 ]]; then   # the Remove patch needs an author, found the way darcs does
+   [[ -s $REPO/_darcs/prefs/author || -n ${DARCS_EMAIL:-} || -n ${EMAIL:-} || -s ${HOME:-/nonexistent}/.darcs/author ]] \
+      || die "no darcs author configured for the Remove patch (DARCS_EMAIL, ~/.darcs/author)"
+fi
 refuse-unrecorded
 
 step "Finding the patches that touch $LABEL"
@@ -781,7 +796,7 @@ if [[ -n $PRUNE ]]; then
    py descents "$OUT/original.xml" "$OUT/parent.xml" "$EXACT" || fail=1
    rm -rf "$OUT/base" "$OUT/vo" "$OUT/vn" "$OUT/after"
 fi
-rm -f "$OUT/tree.diff"
+rm -f "$OUT"/tree.*
 [[ $fail -eq 0 ]] || die "verify failed: REPO not changed"
 
 if [[ -n $PRUNE ]]; then
@@ -807,6 +822,16 @@ if [[ -n $PRUNE ]]; then
       || die "REPO has pending changes (darcs whatsnew): record or revert them first"
    backup=$REPO.bak-$(date +%F-%H%M%S)
    cp -a --reflink=auto "$REPO" "$backup"
+   NEW=$REPO/_darcs.new   # built before anything moves; the exit trap removes it on a failure
+   cp -a "$OUT/parent/_darcs" _darcs.new
+   rm -rf _darcs.new/prefs
+   cp -a _darcs/prefs _darcs.new/prefs   # remotes, author, hooks
+   [[ ! -d _darcs/spinoff ]] || cp -a _darcs/spinoff _darcs.new/
+   mkdir -p _darcs.new/spinoff
+   now=$(date +%FT%T)
+   while IFS=$'\t' read -r old new name; do   # printf, not sed: PATHS may hold any character
+      printf '%s\t%s\t%s\t%s\t%s\n' "$now" "$LABEL" "$old" "$new" "$name"
+   done < "$OUT/rehashed.tsv" >> _darcs.new/spinoff/rehashed.tsv
 fi
 mkdir "$DEST"
 for x in "${PATHS[@]}"; do mkdir -p "$DEST/$(dirname "$x")"; done
@@ -815,15 +840,11 @@ for x in "${LIVE[@]}"; do   # untracked files in them go along
 done
 [[ -n $DISCARD ]] || cp -a "$OUT/spinoff/_darcs" "$DEST/_darcs" || put-back "cannot write $DEST"
 if [[ -n $PRUNE ]]; then
-   cp -a "$OUT/parent/_darcs" _darcs.new
-   rm -rf _darcs.new/prefs && cp -a _darcs/prefs _darcs.new/prefs   # remotes, author, hooks
-   [[ ! -d _darcs/spinoff ]] || cp -a _darcs/spinoff _darcs.new/
-   rm -rf _darcs && mv _darcs.new _darcs
-   mkdir -p _darcs/spinoff
-   now=$(date +%FT%T)
-   while IFS=$'\t' read -r old new name; do   # printf, not sed: PATHS may hold any character
-      printf '%s\t%s\t%s\t%s\t%s\n' "$now" "$LABEL" "$old" "$new" "$name"
-   done < "$OUT/rehashed.tsv" >> _darcs/spinoff/rehashed.tsv
+   if ! { mv _darcs _darcs.old && mv _darcs.new _darcs; }; then
+      [[ -e _darcs ]] || mv _darcs.old _darcs
+      put-back "cannot swap _darcs"
+   fi
+   rm -rf _darcs.old
 fi
 if [[ -z $PRUNE && ${#LIVE[@]} -gt 0 ]]; then   # the PATHS are gone from the tree: record that, or put them back
    darcs record --all -m "$REMOVE" "${LIVE[@]}" </dev/null >>"$OUT/darcs.log" 2>&1 \
@@ -831,7 +852,7 @@ if [[ -z $PRUNE && ${#LIVE[@]} -gt 0 ]]; then   # the PATHS are gone from the tr
 fi
 
 rm -rf "$OUT"
-[[ -z $DISCARD ]] || rm -rf "$DEST"
+[[ -z $DISCARD ]] || { chmod -R u+w "$DEST"; rm -rf "$DEST"; }   # a read-only directory could not be emptied
 step-done
 printf 'Done in %d s\n' "$SECONDS"
 [[ -n $DISCARD ]] || echo "spinoff: $DEST$( (cd "$DEST" && darcs whatsnew -s >/dev/null 2>&1) && echo ' (with the unrecorded changes the PATHS had)')"
