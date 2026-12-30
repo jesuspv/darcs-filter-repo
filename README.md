@@ -133,6 +133,19 @@ old clone: that brings the secret back. Change the secret if anybody could have 
 
 Kept here, and unknown to git: moves, token replaces and explicit dependencies.
 
+## Coming from darcs-spinoff
+
+This repo was `darcs-spinoff`, which this command replaces. Its last version is at commit
+[`289f050`](https://github.com/jesuspv/darcs-filter-repo/tree/289f050).
+
+| `darcs-spinoff` | Now |
+|---|---|
+| `darcs-spinoff REPO DEST PATH` | `darcs clone REPO DEST`, `darcs-filter-repo --path PATH DEST`, then remove PATH in REPO and record it |
+| `darcs-spinoff --prune REPO /dev/null PATH` | `darcs-filter-repo --path PATH --invert-paths REPO` |
+| `darcs-spinoff --prune REPO DEST PATH` | clone and filter DEST as above, then `darcs-filter-repo --path PATH --invert-paths REPO` |
+
+Unlike `darcs-spinoff`, DEST keeps REPO's tags.
+
 # Tests
 
 `./test.sh` runs the script on toy repos in a temporary directory.

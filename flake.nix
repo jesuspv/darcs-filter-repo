@@ -1,6 +1,6 @@
 # From https://ertt.ca/nix/shell-scripts/
 {
-  description = "git filter-repo mimic for darcs: keep, erase or edit paths and text across the whole history";
+  description = "git filter-repo mimic for darcs: erase, move or edit paths and text across the whole history, or split a directory into its own repo";
 
   inputs.flake-utils.url = "github:numtide/flake-utils";
   inputs.nixpkgs.url     = "nixpkgs";
